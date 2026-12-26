@@ -7,6 +7,10 @@ Krita already has an Android version of its own. This one is built from the same
 works on a tablet. Krita's source is not copied into this repository: `scripts/fetch.sh` downloads it at the exact commit
 in [versions.env](versions.env), and everything changed is in [patches/](patches).
 
+![A painting with seven layers](docs/images/painting.jpg)
+
+*On a Galaxy Tab S11 Ultra. All pictures are real screenshots.*
+
 ## What is different from Krita
 
 | | |
@@ -15,11 +19,13 @@ in [versions.env](versions.env), and everything changed is in [patches/](patches
 | Fingers | Bigger menus, check boxes, scroll bars, splitters and tool buttons. Dialogs have a title bar and a close button |
 | S Pen and other pens | The first stroke is no longer cut off when the pen lands without hovering first; less delay |
 | Share | Pictures come in from a gallery and go out to any app |
-| 120 Hz screens, Samsung DeX, resizable windows | Built in. Windows are tested on an emulator; 120 Hz and DeX still need a real tablet |
+| 120 Hz screens, Samsung DeX, resizable windows | Built in. Used on a Galaxy Tab S11 Ultra at 120 Hz; resizing is tested on an emulator; DeX is not tested yet |
 | Crashes | Three fixed that random touches found |
 | Left out | Krita's donation and shop pages, which belong to Krita |
 
 Like Krita's own Android version, it has no Python scripts, G'MIC filters, or import of PDF and camera raw files yet.
+
+![A tap with one finger opens brushes and colors](docs/images/palette.jpg)
 
 ## Install it
 
