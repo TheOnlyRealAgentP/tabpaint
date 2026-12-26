@@ -1,0 +1,1429 @@
+TabPaint: fix three crashes, open files other apps send by path, own name in message boxes
+
+- The preset panel could switch between its tall and wide layout without end while being resized.
+- Arrow keys and tool settings crashed the shape, text and fill tools when no vector layer was active.
+
+
+diff --git a/krita/main.cc b/krita/main.cc
+index 6a051c7e9a226f48f72d6c8a6085bca17277af11..506f926e3b94d5bb5e1f9f7a5cd70dfd43569565 100644
+--- a/krita/main.cc
++++ b/krita/main.cc
+@@ -822,7 +822,7 @@ if (!qEnvironmentVariableIsEmpty("KRITA_OPENGL_DEBUG")) {
+         if (osVersion.majorVersion() < QOperatingSystemVersion::Windows7.majorVersion()) {
+             if (cfg.readEntry("WarnedAboutUnsupportedWindows", false)) {
+                 QMessageBox::information(nullptr,
+-                                         i18nc("@title:window", "Krita: Warning"),
++                                         QStringLiteral("TabPaint"),
+                                          i18n("You are running an unsupported version of Windows: %1.\n"
+                                               "This is not recommended. Do not report any bugs.\n"
+                                               "Please update to a supported version of Windows: Windows 7, 8, 8.1 or 10.", osVersion.name()));
+diff --git a/libs/global/kis_assert.cpp b/libs/global/kis_assert.cpp
+index 0497700480bed9bb10777817ad42110420611cf4..34c7c666c7c8dc411aa3fdcc6f21770f83c0100b 100644
+--- a/libs/global/kis_assert.cpp
++++ b/libs/global/kis_assert.cpp
+@@ -79,7 +79,7 @@ void kis_assert_common(const char *assertion, const char *file, int line, bool a
+ 
+     if (!disableAssertMsg) {
+         button =
+-            QMessageBox::critical(qApp->activeWindow(), i18nc("@title:window", "Krita: Internal Error"),
++            QMessageBox::critical(qApp->activeWindow(), QStringLiteral("TabPaint"),
+                                   longMessage,
+                                   QMessageBox::Ignore | QMessageBox::Abort,
+                                   QMessageBox::Ignore);
+diff --git a/libs/resources/KisResourceCacheDb.cpp b/libs/resources/KisResourceCacheDb.cpp
+index e901450fa32675124c8c62931bdccb3f59f1badd..aa0d3cbf179628c91b0235f9fdeb39238f4924d6 100644
+--- a/libs/resources/KisResourceCacheDb.cpp
++++ b/libs/resources/KisResourceCacheDb.cpp
+@@ -350,7 +350,7 @@ QSqlError createDatabase(const QString &location)
+                 }
+ 
+                 if (schemaIsOutDated) {
+-                    QMessageBox::critical(0, i18nc("@title:window", "Krita"), i18n("The resource database scheme has changed. Krita will backup your database and create a new database."));
++                    QMessageBox::critical(0, QStringLiteral("TabPaint"), i18n("The resource database scheme has changed. Krita will backup your database and create a new database."));
+                     if (QVersionNumber::compare(oldSchemaVersionNumber, QVersionNumber::fromString("0.0.14")) > 0) {
+                         KisResourceLocator::instance()->saveTags();
+                     }
+diff --git a/libs/resourcewidgets/KisResourceItemChooser.cpp b/libs/resourcewidgets/KisResourceItemChooser.cpp
+index bdbc266a7420de4ac9c2f883d761170c0da8f5b3..ac33642c3bab22d7ab05590909953341218354f7 100644
+--- a/libs/resourcewidgets/KisResourceItemChooser.cpp
++++ b/libs/resourcewidgets/KisResourceItemChooser.cpp
+@@ -12,6 +12,7 @@
+ 
+ #include <math.h>
+ 
++#include <QElapsedTimer>
+ #include <QGridLayout>
+ #include <QButtonGroup>
+ #include <QHeaderView>
+@@ -27,6 +28,7 @@
+ #include <QWheelEvent>
+ #include <QLineEdit>
+ #include <QStandardPaths>
++#include <QTimer>
+ 
+ #include "ksharedconfig.h"
+ #include "kconfiggroup.h"
+@@ -94,6 +96,9 @@ public:
+     Layout layout = Layout::NotSet;
+     ListViewMode requestedViewMode = ListViewMode::IconGrid;
+     bool isResponsive = false;
++    bool layoutChangePending = false;
++    int quickLayoutChanges = 0;
++    QElapsedTimer sinceLayoutChange;
+     bool showViewModeBtn = true;
+     bool showStoragePopupBtn = true;
+ 
+@@ -687,9 +692,35 @@ bool KisResourceItemChooser::eventFilter(QObject *object, QEvent *event)
+ void KisResourceItemChooser::resizeEvent(QResizeEvent *event)
+ {
+     QWidget::resizeEvent(event);
+-    changeLayoutBasedOnSize();
+     updateView();
+     updatePreview(d->view->currentIndex());
++
++    // Another arrangement has another minimum size, so changing it from in here resizes the dock
++    // and with it this widget again. At some sizes that never came to an end.
++    if (d->isResponsive && !d->layoutChangePending) {
++        d->layoutChangePending = true;
++        if (d->layout == Layout::NotSet) {
++            changeLayoutBasedOnSize();
++        }
++        QTimer::singleShot(0, this, [this]() {
++            d->layoutChangePending = false;
++            const Layout before = d->layout;
++            if (d->sinceLayoutChange.isValid() && d->sinceLayoutChange.elapsed() > 500) {
++                d->quickLayoutChanges = 0;
++            }
++            // Neither arrangement fits here: stay with the one there is.
++            if (d->quickLayoutChanges >= 4) {
++                return;
++            }
++            changeLayoutBasedOnSize();
++            if (d->layout != before) {
++                d->quickLayoutChanges++;
++                d->sinceLayoutChange.start();
++                updateView();
++                updatePreview(d->view->currentIndex());
++            }
++        });
++    }
+ }
+ 
+ void KisResourceItemChooser::showEvent(QShowEvent *event)
+diff --git a/libs/resourcewidgets/KisStorageChooserWidget.cpp b/libs/resourcewidgets/KisStorageChooserWidget.cpp
+index 253b7f252ef3cc74f63714c97aaf6d5f40f7e070..087f55cf4349aa2cf26287bfb871994789023e42 100644
+--- a/libs/resourcewidgets/KisStorageChooserWidget.cpp
++++ b/libs/resourcewidgets/KisStorageChooserWidget.cpp
+@@ -176,7 +176,7 @@ void KisStorageChooserWidget::activated(const QModelIndex &index)
+     }
+ 
+     if (!warning.isEmpty()) {
+-        QMessageBox::critical(qApp->activeWindow(), i18nc("@title:window", "Krita"), warning);
++        QMessageBox::critical(qApp->activeWindow(), QStringLiteral("TabPaint"), warning);
+     }
+ 
+     repaint(); // this helps the chooser widget update the active state checkbox. The first checkbox doesn't repaint correctly without it
+diff --git a/libs/ui/KisApplication.cpp b/libs/ui/KisApplication.cpp
+index 246085476dfb37399bb2487062fa0088173bb791..7163b0ce45582e84dfb5dafe4c1f3be7592c33a5 100644
+--- a/libs/ui/KisApplication.cpp
++++ b/libs/ui/KisApplication.cpp
+@@ -481,13 +481,13 @@ bool KisApplication::registerResources()
+ #endif
+ 
+     if (!KisResourceCacheDb::initialize(databaseLocation)) {
+-        QMessageBox::critical(qApp->activeWindow(), i18nc("@title:window", "Krita: Fatal error"), i18n("%1\n\nKrita will quit now.", KisResourceCacheDb::lastError()));
++        QMessageBox::critical(qApp->activeWindow(), QStringLiteral("TabPaint"), i18n("%1\n\nKrita will quit now.", KisResourceCacheDb::lastError()));
+     }
+ 
+     KisResourceLocator::LocatorError r = KisResourceLocator::instance()->initialize(KoResourcePaths::getApplicationRoot() + "/share/krita");
+     connect(KisResourceLocator::instance(), SIGNAL(progressMessage(const QString&)), this, SLOT(setSplashScreenLoadingText(const QString&)));
+     if (r != KisResourceLocator::LocatorError::Ok && qApp->inherits("KisApplication")) {
+-        QMessageBox::critical(qApp->activeWindow(), i18nc("@title:window", "Krita: Fatal error"), KisResourceLocator::instance()->errorMessages().join('\n') + i18n("\n\nKrita will quit now."));
++        QMessageBox::critical(qApp->activeWindow(), QStringLiteral("TabPaint"), KisResourceLocator::instance()->errorMessages().join('\n') + i18n("\n\nKrita will quit now."));
+         return false;
+     }
+     return true;
+@@ -523,7 +523,7 @@ bool KisApplication::start(const KisApplicationArguments &args)
+ 
+     if (isWow64() && !cfg.readEntry("WarnedAbout32Bits", false)) {
+         QMessageBox::information(qApp->activeWindow(),
+-                                 i18nc("@title:window", "Krita: Warning"),
++                                 QStringLiteral("TabPaint"),
+                                  i18n("You are running a 32 bits build on a 64 bits Windows.\n"
+                                       "This is not recommended.\n"
+                                       "Please download and install the x64 build instead."));
+@@ -853,18 +853,18 @@ bool KisApplication::start(const KisApplicationArguments &args)
+                                     d->mainWindow->viewManager()->activeNode());
+             }
+             else{
+-                QMessageBox::warning(qApp->activeWindow(), i18nc("@title:window", "Krita:Warning"),
++                QMessageBox::warning(qApp->activeWindow(), QStringLiteral("TabPaint"),
+                                             i18n("Cannot add %1 as a file layer: the file does not exist.", fileLayer->path()));
+             }
+         }
+         else if (this->isRunning()){
+-            QMessageBox::warning(qApp->activeWindow(), i18nc("@title:window", "Krita:Warning"),
++            QMessageBox::warning(qApp->activeWindow(), QStringLiteral("TabPaint"),
+                                 i18n("Cannot add the file layer: no document is open.\n\n"
+ "You can create a new document using the --new-image option, or you can open an existing file.\n\n"
+ "If you instead want to add the file layer to a document in an already running instance of Krita, check the \"Allow only one instance of Krita\" checkbox in the settings (Settings -> General -> Window)."));
+         }
+         else {
+-            QMessageBox::warning(qApp->activeWindow(), i18nc("@title:window", "Krita: Warning"),
++            QMessageBox::warning(qApp->activeWindow(), QStringLiteral("TabPaint"),
+                                 i18n("Cannot add the file layer: no document is open.\n"
+                                      "You can either create a new file using the --new-image option, or you can open an existing file."));
+         }
+@@ -1118,7 +1118,7 @@ void KisApplication::executeRemoteArguments(QByteArray message, KisMainWindow *m
+     if (!args.fileLayer().isEmpty()){
+         if (argsCount > 0  && !documentCreated){
+             //arg was passed but document was not created so don't add the file layer.
+-            QMessageBox::warning(mainWindow, i18nc("@title:window", "Krita:Warning"),
++            QMessageBox::warning(mainWindow, QStringLiteral("TabPaint"),
+                                             i18n("Couldn't open file %1",args.filenames().at(argsCount - 1)));
+         }
+         else if (mainWindow->viewManager()->image()){
+@@ -1132,12 +1132,12 @@ void KisApplication::executeRemoteArguments(QByteArray message, KisMainWindow *m
+                                     d->mainWindow->viewManager()->activeNode());
+             }
+             else{
+-                QMessageBox::warning(mainWindow, i18nc("@title:window", "Krita:Warning"),
++                QMessageBox::warning(mainWindow, QStringLiteral("TabPaint"),
+                                             i18n("Cannot add %1 as a file layer: the file does not exist.", fileLayer->path()));
+             }
+         }
+         else {
+-            QMessageBox::warning(mainWindow, i18nc("@title:window", "Krita:Warning"),
++            QMessageBox::warning(mainWindow, QStringLiteral("TabPaint"),
+                                             i18n("Cannot add the file layer: no document is open."));
+         }
+     }
+@@ -1265,10 +1265,10 @@ bool KisApplication::createNewDocFromTemplate(const QString &fileName, KisMainWi
+         }
+ 
+         if (paths.isEmpty()) {
+-            QMessageBox::critical(qApp->activeWindow(), i18nc("@title:window", "Krita"),
++            QMessageBox::critical(qApp->activeWindow(), QStringLiteral("TabPaint"),
+                                   i18n("No template found for: %1", desktopName));
+         } else if (paths.count() > 1) {
+-            QMessageBox::critical(qApp->activeWindow(), i18nc("@title:window", "Krita"),
++            QMessageBox::critical(qApp->activeWindow(), QStringLiteral("TabPaint"),
+                                   i18n("Too many templates found for: %1", desktopName));
+         } else {
+             templatePath = paths.at(0);
+@@ -1284,7 +1284,7 @@ bool KisApplication::createNewDocFromTemplate(const QString &fileName, KisMainWi
+             return true;
+         }
+         else {
+-            QMessageBox::critical(qApp->activeWindow(), i18nc("@title:window", "Krita"),
++            QMessageBox::critical(qApp->activeWindow(), QStringLiteral("TabPaint"),
+                                   i18n("Template %1 failed to load.", fileName));
+         }
+     }
+@@ -1316,7 +1316,7 @@ void KisApplication::resetConfig()
+             }
+ 
+             QMessageBox::information(qApp->activeWindow(),
+-                                 i18nc("@title:window", "Krita"),
++                                 QStringLiteral("TabPaint"),
+                                  i18n("Krita configurations reset!\n\n"
+                                       "Backup file was created at: %1\n\n"
+                                       "Restart Krita for changes to take effect.",
+@@ -1330,7 +1330,7 @@ void KisApplication::resetConfig()
+         }
+         else {
+             QMessageBox::warning(qApp->activeWindow(),
+-                                 i18nc("@title:window", "Krita"),
++                                 QStringLiteral("TabPaint"),
+                                  i18n("Failed to clear %1\n\n"
+                                       "Please make sure no other program is using the file and try again.",
+                                       kritarcPath),
+@@ -1358,7 +1358,7 @@ void KisApplication::resetConfig()
+ void KisApplication::askResetConfig()
+ {
+     bool ok = QMessageBox::question(qApp->activeWindow(),
+-                                    i18nc("@title:window", "Krita"),
++                                    QStringLiteral("TabPaint"),
+                                     i18n("Do you want to clear the settings file?"),
+                                     QMessageBox::Yes | QMessageBox::No, QMessageBox::No) == QMessageBox::Yes;
+     if (ok) {
+diff --git a/libs/ui/KisDocument.cpp b/libs/ui/KisDocument.cpp
+index 45693172afd35932a1b61d605ed0a6d87e8d4f42..2d127b1b67c06816a44eff20acc717c9996ec41f 100644
+--- a/libs/ui/KisDocument.cpp
++++ b/libs/ui/KisDocument.cpp
+@@ -1052,7 +1052,7 @@ void KisDocument::slotCompleteSavingDocument(const KritaUtils::ExportFileJob &jo
+ 
+ 
+         if (!fileBatchMode()) {
+-            DlgLoadMessages dlg(i18nc("@title:window", "Krita"),
++            DlgLoadMessages dlg(QStringLiteral("TabPaint"),
+                                 i18n("Could not save %1.", job.filePath),
+                                 errorMessage.split("\n", Qt::SkipEmptyParts)
+                                     + warningMessage.split("\n", Qt::SkipEmptyParts),
+@@ -1067,7 +1067,7 @@ void KisDocument::slotCompleteSavingDocument(const KritaUtils::ExportFileJob &jo
+             QStringList reasons = warningMessage.split("\n", Qt::SkipEmptyParts);
+ 
+             DlgLoadMessages dlg(
+-                i18nc("@title:window", "Krita"),
++                QStringLiteral("TabPaint"),
+                 i18nc("dialog box shown to the user if there were warnings while saving the document, "
+                       "%1 is the file path",
+                       "%1 has been saved but is incomplete.",
+@@ -2034,7 +2034,7 @@ bool KisDocument::openFile()
+ {
+     //dbgUI <<"for" << localFilePath();
+     if (!QFile::exists(localFilePath()) && !fileBatchMode()) {
+-        QMessageBox::critical(qApp->activeWindow(), i18nc("@title:window", "Krita"), i18n("File %1 does not exist.", localFilePath()));
++        QMessageBox::critical(qApp->activeWindow(), QStringLiteral("TabPaint"), i18n("File %1 does not exist.", localFilePath()));
+         return false;
+     }
+ 
+@@ -2077,7 +2077,7 @@ bool KisDocument::openFile()
+         KisUsageLogger::log(QString("Loading %1 failed: %2").arg(prettyPath(), msg));
+ 
+         if (!msg.isEmpty() && !fileBatchMode()) {
+-            DlgLoadMessages dlg(i18nc("@title:window", "Krita"),
++            DlgLoadMessages dlg(QStringLiteral("TabPaint"),
+                                 i18n("Could not open %1.", prettyPath()),
+                                 errorMessage().split("\n", Qt::SkipEmptyParts)
+                                     + warningMessage().split("\n", Qt::SkipEmptyParts),
+@@ -2088,7 +2088,7 @@ bool KisDocument::openFile()
+         return false;
+     }
+     else if (!warningMessage().isEmpty() && !fileBatchMode()) {
+-        DlgLoadMessages dlg(i18nc("@title:window", "Krita"),
++        DlgLoadMessages dlg(QStringLiteral("TabPaint"),
+                             i18n("There were problems opening %1.", prettyPath()),
+                             warningMessage().split("\n", Qt::SkipEmptyParts));
+ 
+diff --git a/libs/ui/KisImportExportManager.cpp b/libs/ui/KisImportExportManager.cpp
+index 09d250ecb3d12f6b0b1f3479956061082a03b74c..d1a0a8af09b5cb5f9882b8104c6e911b7bc3047d 100644
+--- a/libs/ui/KisImportExportManager.cpp
++++ b/libs/ui/KisImportExportManager.cpp
+@@ -618,7 +618,7 @@ bool KisImportExportManager::askUserAboutExportConfiguration(
+ 
+         error += "</ul>";
+ 
+-        QMessageBox::critical(KisPart::instance()->currentMainwindow(), i18nc("@title:window", "Krita: Export Error"), error);
++        QMessageBox::critical(KisPart::instance()->currentMainwindow(), QStringLiteral("TabPaint"), error);
+         return false;
+     }
+ 
+diff --git a/libs/ui/KisMainWindow.cpp b/libs/ui/KisMainWindow.cpp
+index dad3521d15f0576adccabbf2625a75b883630c88..e799efc76fa44029b49580fa3ca874939b8e8720 100644
+--- a/libs/ui/KisMainWindow.cpp
++++ b/libs/ui/KisMainWindow.cpp
+@@ -1101,7 +1101,7 @@ void KisMainWindow::setCanvasDetached(bool detach)
+ {
+ #ifdef Q_OS_ANDROID
+     if (detach) {
+-        QMessageBox::warning(this, i18nc("@title:window", "Krita"),
++        QMessageBox::warning(this, QStringLiteral("TabPaint"),
+                              "Detach Canvas is unsupported on Android");
+     }
+ #else
+@@ -1171,7 +1171,7 @@ bool KisMainWindow::openDocument(const QString &path, OpenFlags flags)
+ 
+     if (!QFile(path).exists()) {
+         if (!(flags & BatchMode)) {
+-            QMessageBox::critical(qApp->activeWindow(), i18nc("@title:window", "Krita"), i18n("The file %1 does not exist.", path));
++            QMessageBox::critical(qApp->activeWindow(), QStringLiteral("TabPaint"), i18n("The file %1 does not exist.", path));
+         }
+         KisRecentFilesManager::instance()->remove(QUrl::fromLocalFile(path)); //remove the file from the recent-opened-file-list
+         return false;
+@@ -1315,7 +1315,7 @@ void KisMainWindow::slotSaveCanceled(const QString &errMsg)
+ {
+     if (!errMsg.isEmpty()) {   // empty when cancelled by user
+         KisUsageLogger::log(QString("Saving cancelled. Error:").arg(errMsg));
+-        QMessageBox::critical(this, i18nc("@title:window", "Krita"), errMsg);
++        QMessageBox::critical(this, QStringLiteral("TabPaint"), errMsg);
+     }
+     else {
+         KisUsageLogger::log(QString("Saving cancelled by the user."));
+@@ -1412,7 +1412,7 @@ bool KisMainWindow::saveDocument(KisDocument *document, bool saveas, bool isExpo
+     }
+     else if (dlg.result() == KisDelayedSaveDialog::Ignored) {
+         QMessageBox::critical(qApp->activeWindow(),
+-                              i18nc("@title:window", "Krita"),
++                              QStringLiteral("TabPaint"),
+                               i18n("You are saving a file while the image is "
+                                    "still rendering. The saved file may be "
+                                    "incomplete or corrupted.\n\n"
+@@ -2119,7 +2119,7 @@ void KisMainWindow::slotStoragesWarning(const QString &/*location*/)
+ 
+     if (!checkPaintOpAvailable()) {
+         warning += i18n("\nThere are no brush presets available. Please enable a bundle that has presets before continuing.\n");
+-        QMessageBox::critical(this, i18nc("@title:window", "Krita"), warning);
++        QMessageBox::critical(this, QStringLiteral("TabPaint"), warning);
+ 
+         QAction *action = actionCollection()->action("manage_bundles");
+         if (action) {
+@@ -2128,7 +2128,7 @@ void KisMainWindow::slotStoragesWarning(const QString &/*location*/)
+     }
+ 
+     if (!checkActiveBundlesAvailable()) {
+-        QMessageBox::warning(this, i18nc("@title:window", "Krita"), warning + i18n("\nOnly your local resources are available."));
++        QMessageBox::warning(this, QStringLiteral("TabPaint"), warning + i18n("\nOnly your local resources are available."));
+     }
+ 
+ }
+@@ -2267,7 +2267,7 @@ void KisMainWindow::importAnimation()
+         if (!status.isOk() && !status.isInternalError()) {
+             QString msg = status.errorMessage();
+             if (!msg.isEmpty())
+-                QMessageBox::critical(qApp->activeWindow(), i18nc("@title:window", "Krita"), i18n("Could not finish import animation:\n%1", msg));
++                QMessageBox::critical(qApp->activeWindow(), QStringLiteral("TabPaint"), i18n("Could not finish import animation:\n%1", msg));
+         }
+         activeView()->canvasBase()->refetchDataFromImage();
+     }
+@@ -2328,7 +2328,7 @@ void KisMainWindow::importVideoAnimation()
+             KoColor bgColor(qc, cs);
+ 
+             if (!document->newImage(name, width, height, cs, bgColor, KisConfig::RASTER_LAYER, 1, "", double(resolution / 72) )) {
+-                QMessageBox::critical(qApp->activeWindow(), i18nc("@title:window", "Krita"), i18n("Failed to create new document. Animation import aborted."));
++                QMessageBox::critical(qApp->activeWindow(), QStringLiteral("TabPaint"), i18n("Failed to create new document. Animation import aborted."));
+                 return;
+             }
+ 
+@@ -2347,7 +2347,7 @@ void KisMainWindow::importVideoAnimation()
+         if (!status.isOk() && !status.isInternalError()) {
+             QString msg = status.errorMessage();
+             if (!msg.isEmpty())
+-                QMessageBox::critical(qApp->activeWindow(), i18nc("@title:window", "Krita"), i18n("Could not finish import animation:\n%1", msg));
++                QMessageBox::critical(qApp->activeWindow(), QStringLiteral("TabPaint"), i18n("Could not finish import animation:\n%1", msg));
+         }
+ 
+         activeView()->canvasBase()->refetchDataFromImage();
+@@ -2993,7 +2993,7 @@ void KisMainWindow::newWindow()
+ #ifdef Q_OS_ANDROID
+     // Check if current mainwindow exists, just to be sure.
+     if (KisPart::instance()->currentMainwindow()) {
+-        QMessageBox::warning(this, i18nc("@title:window", "Krita"),
++        QMessageBox::warning(this, QStringLiteral("TabPaint"),
+                              "Creating a New Main Window is unsupported on Android");
+         return;
+     }
+diff --git a/libs/ui/KisPart.cpp b/libs/ui/KisPart.cpp
+index bdc5eba9fdbdc6cac090b93e7e2f67e6ec5aa86d..f8c48ba015d70d49a206a133b0bcfd81f0856c50 100644
+--- a/libs/ui/KisPart.cpp
++++ b/libs/ui/KisPart.cpp
+@@ -550,10 +550,10 @@ void KisPart::openTemplate(const QUrl &url)
+     }
+     else {
+         if (document->errorMessage().isEmpty()) {
+-            QMessageBox::critical(qApp->activeWindow(), i18nc("@title:window", "Krita"), i18n("Could not create document from template\n%1", document->localFilePath()));
++            QMessageBox::critical(qApp->activeWindow(), QStringLiteral("TabPaint"), i18n("Could not create document from template\n%1", document->localFilePath()));
+         }
+         else {
+-            QMessageBox::critical(qApp->activeWindow(), i18nc("@title:window", "Krita"), i18n("Could not create document from template\n%1\nReason: %2", document->localFilePath(), document->errorMessage()));
++            QMessageBox::critical(qApp->activeWindow(), QStringLiteral("TabPaint"), i18n("Could not create document from template\n%1\nReason: %2", document->localFilePath(), document->errorMessage()));
+         }
+         delete document;
+         return;
+diff --git a/libs/ui/KisReferenceImage.cpp b/libs/ui/KisReferenceImage.cpp
+index 63cb344a9223d8c5935d102f5e3e99d5e865e652..0c636c584928756ecbc5a967f7194be8320a1636 100644
+--- a/libs/ui/KisReferenceImage.cpp
++++ b/libs/ui/KisReferenceImage.cpp
+@@ -172,7 +172,7 @@ KisReferenceImage * KisReferenceImage::fromFile(const QString &filename, const K
+         delete reference;
+ 
+         if (parent) {
+-            QMessageBox::critical(parent, i18nc("@title:window", "Krita"), i18n("Could not load %1.", filename));
++            QMessageBox::critical(parent, QStringLiteral("TabPaint"), i18n("Could not load %1.", filename));
+         }
+ 
+         return nullptr;
+diff --git a/libs/ui/KisRemoteFileFetcher.cpp b/libs/ui/KisRemoteFileFetcher.cpp
+index 16e3de846c01fd57e329b77debf513d0090c8f65..7e6e0bcb9b63d1bb8ea86ccc9fb372eb8fdd28b0 100644
+--- a/libs/ui/KisRemoteFileFetcher.cpp
++++ b/libs/ui/KisRemoteFileFetcher.cpp
+@@ -37,7 +37,7 @@ bool KisRemoteFileFetcher::fetchFile(const QUrl &remote, QIODevice *io)
+ 
+     if (remote.scheme() != "data") {
+         QMessageBox msgBox;
+-        msgBox.setWindowTitle(i18nc("@title:window", "Krita"));
++        msgBox.setWindowTitle(QStringLiteral("TabPaint"));
+         msgBox.setIcon(QMessageBox::Question);
+         msgBox.setText(i18nc("Fetching remote image",
+                              "Do you want to download the image from %1?\nClick \"Show Details\" to view the full link "
+@@ -61,7 +61,7 @@ bool KisRemoteFileFetcher::fetchFile(const QUrl &remote, QIODevice *io)
+     QLocale loc;
+ 
+     QProgressDialog progress;
+-    progress.setWindowTitle(i18nc("@title:window", "Krita"));
++    progress.setWindowTitle(QStringLiteral("TabPaint"));
+     progress.setLabelText(i18nc("Fetching remote image", "Downloading image from %1...").arg(remote.host()));
+     progress.setMinimum(0);
+     progress.setMaximum(0);
+@@ -88,7 +88,7 @@ bool KisRemoteFileFetcher::fetchFile(const QUrl &remote, QIODevice *io)
+ 
+     if (m_reply->error() != QNetworkReply::NoError) {
+         QMessageBox msgBox;
+-        msgBox.setWindowTitle(i18nc("@title:window", "Krita"));
++        msgBox.setWindowTitle(QStringLiteral("TabPaint"));
+         msgBox.setIcon(QMessageBox::Critical);
+         msgBox.setText(i18nc("Fetching remote image", "Could not download %1.").arg(remote.toDisplayString()));
+         msgBox.setDetailedText(m_reply->errorString());
+diff --git a/libs/ui/KisTemplateCreateDia.cpp b/libs/ui/KisTemplateCreateDia.cpp
+index d1c826e9820cc34e2244184c84ff2a1c593e86c5..41eba16626591b4aeb40c4a4efb3f3887e0c0430 100644
+--- a/libs/ui/KisTemplateCreateDia.cpp
++++ b/libs/ui/KisTemplateCreateDia.cpp
+@@ -281,7 +281,7 @@ void KisTemplateCreateDia::slotOk() {
+         KisTemplate *existingTemplate=group->find(d->m_name->text());
+         if (existingTemplate && !existingTemplate->isHidden()) {
+             if (QMessageBox::warning(this,
+-                                     i18nc("@title:window", "Krita"),
++                                     QStringLiteral("TabPaint"),
+                                      i18n("Do you really want to overwrite the existing '%1' template?", existingTemplate->name()),
+                                      QMessageBox::Yes | QMessageBox::No, QMessageBox::Yes) == QMessageBox::Yes) {
+                 group->add(t, true);
+@@ -387,7 +387,7 @@ void KisTemplateCreateDia::slotSelect() {
+     }
+     QImage image(fn);
+     if (image.isNull()) {
+-        QMessageBox::warning(this, i18nc("@title:window", "Krita"), i18n("%1 is not a valid image file!", fn));
++        QMessageBox::warning(this, QStringLiteral("TabPaint"), i18n("%1 is not a valid image file!", fn));
+     }
+     d->m_customFile = fn;
+     d->m_customPixmap = QPixmap();
+diff --git a/libs/ui/KisView.cpp b/libs/ui/KisView.cpp
+index 3da8e68022f642f8a7aebeb506e5faaa9bb10ef0..06e0b1abfb557668cdeb11c7c731c86b714f60ad 100644
+--- a/libs/ui/KisView.cpp
++++ b/libs/ui/KisView.cpp
+@@ -680,7 +680,7 @@ void KisView::dropEvent(QDropEvent *event)
+                                     .errorMessage();
+                             QMessageBox::warning(
+                                 this,
+-                                i18nc("@title:window", "Krita"),
++                                QStringLiteral("TabPaint"),
+                                 i18n("Could not open %2.\nReason: %1.",
+                                      msg,
+                                      url.toDisplayString()));
+@@ -1167,7 +1167,7 @@ bool KisView::queryClose()
+             name = i18n("Untitled");
+ 
+         int res = QMessageBox::warning(this,
+-                                       i18nc("@title:window", "Krita"),
++                                       QStringLiteral("TabPaint"),
+                                        i18n("<p>The document <b>'%1'</b> has been modified.</p><p>Do you want to save it?</p>", name),
+                                        QMessageBox::Yes | QMessageBox::No | QMessageBox::Cancel, QMessageBox::Yes);
+ 
+diff --git a/libs/ui/KisWelcomePageWidget.cpp b/libs/ui/KisWelcomePageWidget.cpp
+index 29b90653044da8e3718c78cf38c266d8c20e2c8a..ba634d9de62bdd48d3526004cc72a1dd67aa1b22 100644
+--- a/libs/ui/KisWelcomePageWidget.cpp
++++ b/libs/ui/KisWelcomePageWidget.cpp
+@@ -728,7 +728,7 @@ void KisWelcomePageWidget::slotSetUpdateStatus(KisUpdaterStatus updateStatus)
+ 
+ void KisWelcomePageWidget::slotShowUpdaterErrorDetails()
+ {
+-    QMessageBox::warning(qApp->activeWindow(), i18nc("@title:window", "Krita"), m_updaterStatus.updaterOutput());
++    QMessageBox::warning(qApp->activeWindow(), QStringLiteral("TabPaint"), m_updaterStatus.updaterOutput());
+ }
+ 
+ void KisWelcomePageWidget::updateVersionUpdaterFrame()
+diff --git a/libs/ui/KisWindowLayoutResource.cpp b/libs/ui/KisWindowLayoutResource.cpp
+index 9b226aecc29ada93e559ff81f6d395c4cb328468..a7c46f0c6cbd76af81019a6b30f2b7046bfe5587 100644
+--- a/libs/ui/KisWindowLayoutResource.cpp
++++ b/libs/ui/KisWindowLayoutResource.cpp
+@@ -387,7 +387,7 @@ void KisWindowLayoutResource::loadXml(const QDomElement &element) const
+ 
+ #ifdef Q_OS_ANDROID
+     if (element.firstChildElement("window") != element.lastChildElement("window")) {
+-        QMessageBox::warning(qApp->activeWindow(), i18nc("@title:window", "Krita"),
++        QMessageBox::warning(qApp->activeWindow(), QStringLiteral("TabPaint"),
+                              "Workspaces with multiple windows isn't supported on Android");
+         return;
+     }
+diff --git a/libs/ui/animation/KisAnimationRender.cpp b/libs/ui/animation/KisAnimationRender.cpp
+index ad18b96825ce17e7c3aba82e4efa96f5f0554a2b..c1755de305bf9bc3d845274ab58ba7b504fdb00f 100644
+--- a/libs/ui/animation/KisAnimationRender.cpp
++++ b/libs/ui/animation/KisAnimationRender.cpp
+@@ -110,7 +110,7 @@ bool KisAnimationRender::render(KisDocument *doc, KisViewManager *viewManager, K
+ 
+             qWarning() << type <<"requires width and height to be even, resize and try again!";
+             doc->setErrorMessage(i18n("%1 requires width and height to be even numbers.  Please resize or crop the image before exporting.", type));
+-            QMessageBox::critical(qApp->activeWindow(), i18nc("@title:window", "Krita"), i18n("Could not render animation:\n%1", doc->errorMessage()));
++            QMessageBox::critical(qApp->activeWindow(), QStringLiteral("TabPaint"), i18n("Could not render animation:\n%1", doc->errorMessage()));
+ 
+             return false;
+         }
+@@ -196,7 +196,7 @@ bool KisAnimationRender::render(KisDocument *doc, KisViewManager *viewManager, K
+                 }
+ 
+                 if (!exportResult.isOk()) {
+-                    QMessageBox::critical(qApp->activeWindow(), i18nc("@title:window", "Krita"), i18n("Could not render animation:\n%1", exportResult.errorMessage()));
++                    QMessageBox::critical(qApp->activeWindow(), QStringLiteral("TabPaint"), i18n("Could not render animation:\n%1", exportResult.errorMessage()));
+ 
+                     delayReturnSuccess = false; // Delay return to clean up exported frames.
+                 }
+diff --git a/libs/ui/animation/KisDlgAnimationRenderer.cpp b/libs/ui/animation/KisDlgAnimationRenderer.cpp
+index 499493012739ba70d9b7edc47c645740de23a0bd..a9b87c4b24df3d5c04230f5a45d26bead561c161 100644
+--- a/libs/ui/animation/KisDlgAnimationRenderer.cpp
++++ b/libs/ui/animation/KisDlgAnimationRenderer.cpp
+@@ -968,16 +968,16 @@ void KisDlgAnimationRenderer::slotButtonClicked(int button)
+         QString fileName = m_page->videoFilename->fileName();
+ 
+         if (fileName.isEmpty()) {
+-            QMessageBox::warning(this, i18nc("@title:window", "Krita"), i18n("Please enter a file name to render to."));
++            QMessageBox::warning(this, QStringLiteral("TabPaint"), i18n("Please enter a file name to render to."));
+             return;
+         }
+         else {
+             switch (validateFFmpeg(m_page->ffmpegLocation->fileName())) {
+                 case FFmpegValidationResult::COMPRESSED_FORMAT:
+-                    QMessageBox::warning(this, i18nc("@title:window", "Krita"), i18n("The FFmpeg that you've given us appears to be compressed. Please try to extract FFmpeg from the archive first."));
++                    QMessageBox::warning(this, QStringLiteral("TabPaint"), i18n("The FFmpeg that you've given us appears to be compressed. Please try to extract FFmpeg from the archive first."));
+                     return;
+                 case FFmpegValidationResult::NOT_A_BINARY:
+-                    QMessageBox::warning(this, i18nc("@title:window", "Krita"), i18n("The FFmpeg that you've given us appears to be invalid. Please select the correct location of an FFmpeg executable on your system."));
++                    QMessageBox::warning(this, QStringLiteral("TabPaint"), i18n("The FFmpeg that you've given us appears to be invalid. Please select the correct location of an FFmpeg executable on your system."));
+                     return;
+                 default:
+                     break;
+diff --git a/libs/ui/animation/KisDlgImportVideoAnimation.cpp b/libs/ui/animation/KisDlgImportVideoAnimation.cpp
+index 0a0b54341799219de997fd2e80b5e460c397cdd6..496f56ea2422ff8dd2bd64c14c3faad6fcf4cbde 100644
+--- a/libs/ui/animation/KisDlgImportVideoAnimation.cpp
++++ b/libs/ui/animation/KisDlgImportVideoAnimation.cpp
+@@ -61,7 +61,7 @@ KisDlgImportVideoAnimation::KisDlgImportVideoAnimation(KisMainWindow *mainWindow
+     } else {
+         enableButtonOk(false);
+         m_ui.tabGeneral->setEnabled(false);
+-        QMessageBox::warning(this, i18nc("@title:window", "Krita"), i18n("FFMpeg not found! Please add a path to FFMpeg in the \"Advanced\" tab"));
++        QMessageBox::warning(this, QStringLiteral("TabPaint"), i18n("FFMpeg not found! Please add a path to FFMpeg in the \"Advanced\" tab"));
+     }
+ 
+     QJsonObject ffprobeInfo = KisFFMpegWrapper::findFFProbe(ffprobeFileInfo.absoluteFilePath());
+@@ -169,7 +169,7 @@ RenderedFrames KisDlgImportVideoAnimation::renderFrames(const QDir& directory)
+     QList<int> &frameTimeList = frames.renderedFrameTargetTimes;
+ 
+     if ( !directory.mkpath(".") ) {
+-        QMessageBox::warning(this, i18nc("@title:window", "Krita"), i18n("Failed to create a work directory, make sure you have write permission"));
++        QMessageBox::warning(this, QStringLiteral("TabPaint"), i18n("Failed to create a work directory, make sure you have write permission"));
+         return frames;
+     }
+ 
+@@ -286,7 +286,7 @@ RenderedFrames KisDlgImportVideoAnimation::renderFrames(const QDir& directory)
+     }
+ 
+     if ( frameFileList.isEmpty() ) {
+-         QMessageBox::critical(this, i18nc("@title:window", "Krita"), i18n("Failed to export frames from video"));
++         QMessageBox::critical(this, QStringLiteral("TabPaint"), i18n("Failed to export frames from video"));
+     }
+ 
+     return frames;
+@@ -564,7 +564,7 @@ void KisDlgImportVideoAnimation::slotFFProbeFile()
+             m_ui.cmbFFProbeLocation->setCurrentText(filenames[0]);
+             return;
+         }
+-        QMessageBox::warning(this, i18nc("@title:window", "Krita"), i18n("FFProbe is invalid!"));
++        QMessageBox::warning(this, QStringLiteral("TabPaint"), i18n("FFProbe is invalid!"));
+     }
+ 
+ }
+@@ -585,14 +585,14 @@ void KisDlgImportVideoAnimation::slotFFMpegFile()
+                 m_ui.cmbFFMpegLocation->addItem(filenames[0],ffmpegInfo);
+                 m_ui.cmbFFMpegLocation->setCurrentText(filenames[0]);
+             } else {
+-                QMessageBox::warning(this, i18nc("@title:window", "Krita"), i18n("FFMpeg is invalid!"));
++                QMessageBox::warning(this, QStringLiteral("TabPaint"), i18n("FFMpeg is invalid!"));
+             }
+             m_ui.tabGeneral->setEnabled(true);
+             return;
+         }
+ 
+         m_ui.tabGeneral->setEnabled(false);
+-        QMessageBox::critical(this, i18nc("@title:window", "Krita"), i18n("No FFMpeg found!"));
++        QMessageBox::critical(this, QStringLiteral("TabPaint"), i18n("No FFMpeg found!"));
+     }
+ 
+ }
+@@ -659,7 +659,7 @@ KisBasicVideoInfo KisDlgImportVideoAnimation::loadVideoInfo(const QString &input
+     QJsonObject ffprobeJsonObj;
+ 
+     std::function<void(void)> warnFFmpegFormatSupport = [this](){
+-        QMessageBox::warning(this, i18nc("@title:window", "Krita"), i18n("Your FFMpeg version does not support this format"));
++        QMessageBox::warning(this, QStringLiteral("TabPaint"), i18n("Your FFMpeg version does not support this format"));
+     };
+ 
+     if (ffprobeInfo["enabled"].toBool()) {
+@@ -699,7 +699,7 @@ KisBasicVideoInfo KisDlgImportVideoAnimation::loadVideoInfo(const QString &input
+         }
+ 
+         if ( videoInfoData.stream == -1 ) {
+-            QMessageBox::warning(this, i18nc("@title:window", "Krita"), i18n("No video stream could be found!"));
++            QMessageBox::warning(this, QStringLiteral("TabPaint"), i18n("No video stream could be found!"));
+             return {};
+         }
+ 
+@@ -769,7 +769,7 @@ KisBasicVideoInfo KisDlgImportVideoAnimation::loadVideoInfo(const QString &input
+             dbgFile << "ffmpeg probe2" << ffmpegJsonObj;
+ 
+             if ( ffprobeJsonObj["error"].toInt() != FFProbeErrorCodes::NONE ) {
+-                QMessageBox::warning(this, i18nc("@title:window", "Krita"), i18n("Failed to load video information"));
++                QMessageBox::warning(this, QStringLiteral("TabPaint"), i18n("Failed to load video information"));
+                 return {};
+             }
+ 
+diff --git a/libs/ui/dialogs/kis_dlg_layer_style.cpp b/libs/ui/dialogs/kis_dlg_layer_style.cpp
+index 5f772cdb0ef4233a09ea5d761d237790e355b2fd..156de181e621aa727c3ad8b06f9eae2ee79e0cc1 100644
+--- a/libs/ui/dialogs/kis_dlg_layer_style.cpp
++++ b/libs/ui/dialogs/kis_dlg_layer_style.cpp
+@@ -398,7 +398,7 @@ void KisDlgLayerStyle::slotLoadStyle()
+             if (!storage->valid()) {
+                 qWarning() << "Attempted to import an invalid layer style library!" << filename;
+                 QMessageBox::warning(this,
+-                                     i18nc("@title:window", "Krita"),
++                                     QStringLiteral("TabPaint"),
+                                      i18n("Could not load layer style library %1.", filename));
+                 return;
+             }
+diff --git a/libs/ui/dialogs/kis_dlg_preferences.cc b/libs/ui/dialogs/kis_dlg_preferences.cc
+index 570439bc72972c256f47601294c9d8f9fda2f404..3c85d1c19bba5dc5e6b63727bbb369606c67f976 100644
+--- a/libs/ui/dialogs/kis_dlg_preferences.cc
++++ b/libs/ui/dialogs/kis_dlg_preferences.cc
+@@ -1153,7 +1153,7 @@ void GeneralTab::getBackgroundImage()
+ 
+     QImage image(fn);
+     if (image.isNull()) {
+-        QMessageBox::warning(this, i18nc("@title:window", "Krita"), i18n("%1 is not a valid image file!", fn));
++        QMessageBox::warning(this, QStringLiteral("TabPaint"), i18n("%1 is not a valid image file!", fn));
+     }
+     else {
+         m_backgroundimage->setText(fn);
+diff --git a/libs/ui/input/kis_tablet_debugger.cpp b/libs/ui/input/kis_tablet_debugger.cpp
+index eb7c16ef1ed0b18228fabe57613055b05c05f0a2..5d80accf0485861b5319a3d2fffbfc4eedf9d56a 100644
+--- a/libs/ui/input/kis_tablet_debugger.cpp
++++ b/libs/ui/input/kis_tablet_debugger.cpp
+@@ -103,7 +103,7 @@ KisTabletDebugger* KisTabletDebugger::instance()
+ void KisTabletDebugger::toggleDebugging()
+ {
+     m_debugEnabled = !m_debugEnabled;
+-    QMessageBox::information(qApp->activeWindow(), i18nc("@title:window", "Krita"), m_debugEnabled ?
++    QMessageBox::information(qApp->activeWindow(), QStringLiteral("TabPaint"), m_debugEnabled ?
+                              i18n("Tablet Event Logging Enabled") :
+                              i18n("Tablet Event Logging Disabled"));
+     if (m_debugEnabled) {
+diff --git a/libs/ui/kis_clipboard.cc b/libs/ui/kis_clipboard.cc
+index 4a699ec0adacad5d351c2872b6ec38df0f12fb9f..323dd5ef22ec0f9d8290fc7220c025b9fa2a3ade 100644
+--- a/libs/ui/kis_clipboard.cc
++++ b/libs/ui/kis_clipboard.cc
+@@ -776,7 +776,7 @@ KisPaintDeviceSP KisClipboard::fetchImageByURL(const QUrl &originalUrl) const
+         if (!mimes.contains(type)) {
+             QString msg = KisImportExportErrorCode(ImportExportCodes::FileFormatNotSupported).errorMessage();
+             QMessageBox::warning(KisPart::instance()->currentMainwindow(),
+-                                 i18nc("@title:window", "Krita"),
++                                 QStringLiteral("TabPaint"),
+                                  i18n("Could not open %2.\nReason: %1.", msg, url.toDisplayString()));
+             return result;
+         }
+diff --git a/libs/ui/kis_custom_pattern.cc b/libs/ui/kis_custom_pattern.cc
+index 75e81f604d5bdf2d8ef5fefe7f4347f61fdb2c80..7e4ded86bd7e7ba25c03fe4ae8f534bdfb819355 100644
+--- a/libs/ui/kis_custom_pattern.cc
++++ b/libs/ui/kis_custom_pattern.cc
+@@ -123,7 +123,7 @@ void KisCustomPattern::slotAddPredefined()
+     bool overwrite = false;
+     if (fi.exists()) {
+         if (hadToChangeFilename) { // if not, the File Dialog would show the warning
+-            if (QMessageBox::warning(this,  i18nc("@title:window", "Krita"), i18n("This pattern already exists. Do you want to overwrite it?"), QMessageBox::Yes | QMessageBox::No) == QMessageBox::Yes) {
++            if (QMessageBox::warning(this,  QStringLiteral("TabPaint"), i18n("This pattern already exists. Do you want to overwrite it?"), QMessageBox::Yes | QMessageBox::No) == QMessageBox::Yes) {
+                 overwrite = true;
+             }
+         } else { // the File Dialog showed the warning and the user said "yeah fine"
+diff --git a/libs/ui/kis_filter_manager.cc b/libs/ui/kis_filter_manager.cc
+index e4556f2b2e014b7e8f2ce72079bb01d24f7d747b..1144161edf910e41955598a49a224c2ada263bea 100644
+--- a/libs/ui/kis_filter_manager.cc
++++ b/libs/ui/kis_filter_manager.cc
+@@ -231,7 +231,7 @@ void KisFilterManager::showFilterDialog(const QString &filterId, KisFilterConfig
+         // Warning bells!
+         if (filter->colorSpaceIndependence() == TO_LAB16) {
+             if (QMessageBox::warning(d->view->mainWindow(),
+-                                     i18nc("@title:window", "Krita"),
++                                     QStringLiteral("TabPaint"),
+                                      i18n("The %1 filter will convert your %2 data to 16-bit L*a*b* and vice versa. ",
+                                           filter->name(),
+                                           dev->colorSpace()->name()),
+@@ -240,7 +240,7 @@ void KisFilterManager::showFilterDialog(const QString &filterId, KisFilterConfig
+ 
+         } else if (filter->colorSpaceIndependence() == TO_RGBA16) {
+             if (QMessageBox::warning(d->view->mainWindow(),
+-                                     i18nc("@title:window", "Krita"),
++                                     QStringLiteral("TabPaint"),
+                                      i18n("The %1 filter will convert your %2 data to 16-bit RGBA and vice versa. ",
+                                           filter->name() , dev->colorSpace()->name()),
+                                      QMessageBox::Ok | QMessageBox::Cancel, QMessageBox::Ok)
+diff --git a/libs/ui/kis_layer_manager.cc b/libs/ui/kis_layer_manager.cc
+index 0db2d7b62c33976d0761245ec39fc5e85cd66c94..9ba9e20b5403704ed49cf1a8be0cfb4d17037a8e 100644
+--- a/libs/ui/kis_layer_manager.cc
++++ b/libs/ui/kis_layer_manager.cc
+@@ -323,7 +323,7 @@ void KisLayerManager::layerProperties()
+             QString scalingFilterNew = dlg.scalingFilter();
+ 
+             if(fileNameNew.isEmpty()){
+-                QMessageBox::critical(m_view->mainWindow(), i18nc("@title:window", "Krita"), i18n("No file name specified"));
++                QMessageBox::critical(m_view->mainWindow(), QStringLiteral("TabPaint"), i18n("No file name specified"));
+                 return;
+             }
+ 
+@@ -1041,7 +1041,7 @@ KisNodeSP KisLayerManager::addFileLayer(KisNodeSP activeNode)
+         QString fileName = dlg.fileName();
+ 
+         if(fileName.isEmpty()){
+-            QMessageBox::critical(m_view->mainWindow(), i18nc("@title:window", "Krita"), i18n("No file name specified"));
++            QMessageBox::critical(m_view->mainWindow(), QStringLiteral("TabPaint"), i18n("No file name specified"));
+             return 0;
+         }
+ 
+diff --git a/libs/ui/kis_node_manager.cpp b/libs/ui/kis_node_manager.cpp
+index d4528a15065361d68e0ebdf278a6edf72619351e..e4f182bb2b271178206c93f4e835cd9e01006645 100644
+--- a/libs/ui/kis_node_manager.cpp
++++ b/libs/ui/kis_node_manager.cpp
+@@ -1315,7 +1315,7 @@ void KisNodeManager::Private::saveDeviceAsImage(KisPaintDeviceSP device,
+ 
+     if (!doc->exportDocumentSync(filename, mimefilter.toLatin1())) {
+         QMessageBox::warning(qApp->activeWindow(),
+-                             i18nc("@title:window", "Krita"),
++                             QStringLiteral("TabPaint"),
+                              i18n("Could not save the layer. %1", doc->errorMessage().toUtf8().data()),
+                              QMessageBox::Ok);
+ 
+@@ -1378,7 +1378,7 @@ void KisNodeManager::saveVectorLayerAsImage()
+ 
+     SvgWriter writer(shapes);
+     if (!writer.save(filename, sizeInPt, true)) {
+-        QMessageBox::warning(qApp->activeWindow(), i18nc("@title:window", "Krita"), i18n("Could not save to svg: %1", filename));
++        QMessageBox::warning(qApp->activeWindow(), QStringLiteral("TabPaint"), i18n("Could not save to svg: %1", filename));
+     }
+ }
+ 
+diff --git a/libs/ui/opengl/KisOpenGLCanvasRenderer.cpp b/libs/ui/opengl/KisOpenGLCanvasRenderer.cpp
+index 93bd8b9afa8c0e8fd2fa9b1269d33168cba6f9fd..6dc836d2e1836a1a8a04efe1a72f900ea20d1f2c 100644
+--- a/libs/ui/opengl/KisOpenGLCanvasRenderer.cpp
++++ b/libs/ui/opengl/KisOpenGLCanvasRenderer.cpp
+@@ -331,7 +331,7 @@ void KisOpenGLCanvasRenderer::reportFailedShaderCompilation(const QString &conte
+ 
+     qDebug() << "Shader Compilation Failure: " << context;
+     // TODO: Should do something else when using QtQuick2
+-    QMessageBox::critical(qApp->activeWindow(), i18nc("@title:window", "Krita"),
++    QMessageBox::critical(qApp->activeWindow(), QStringLiteral("TabPaint"),
+                           i18n("Krita could not initialize the OpenGL canvas:\n\n%1\n\n Krita will disable OpenGL and close now.", context),
+                           QMessageBox::Close);
+ 
+diff --git a/libs/ui/widgets/KoFillConfigWidget.cpp b/libs/ui/widgets/KoFillConfigWidget.cpp
+index 92e7a5bc1ab830cb68adb450e0f6dcf4b0f7a00b..a6a53ed624cb49a092820ac16029963c921b293a 100644
+--- a/libs/ui/widgets/KoFillConfigWidget.cpp
++++ b/libs/ui/widgets/KoFillConfigWidget.cpp
+@@ -420,7 +420,8 @@ void KoFillConfigWidget::slotCanvasResourceChanged(int key, const QVariant &valu
+ 
+ QList<KoShape*> KoFillConfigWidget::currentShapes()
+ {
+-    return d->canvas->selectedShapesProxy()->selection()->selectedEditableShapes();
++    KoSelection *selection = d->canvas->selectedShapesProxy()->selection();
++    return selection ? selection->selectedEditableShapes() : QList<KoShape*>();
+ }
+ 
+ int KoFillConfigWidget::selectedFillIndex() {
+diff --git a/libs/ui/widgets/kis_custom_image_widget.cc b/libs/ui/widgets/kis_custom_image_widget.cc
+index 89598aafbb45d8e52d22a1814cd16856e02f4331..c73254626bf9cb3f62c073360f493deff3fa998b 100644
+--- a/libs/ui/widgets/kis_custom_image_widget.cc
++++ b/libs/ui/widgets/kis_custom_image_widget.cc
+@@ -288,7 +288,7 @@ KisDocument* KisCustomImageWidget::createNewImage()
+ 
+             int result =
+                 QMessageBox::warning(this,
+-                                     i18nc("@title:window", "Krita"),
++                                     QStringLiteral("TabPaint"),
+                                      i18n("Linear gamma RGB color spaces are not supposed to be used "
+                                           "in 8-bit integer modes. It is suggested to use 16-bit integer "
+                                           "or any floating point colorspace for linear profiles.\n\n"
+@@ -430,7 +430,7 @@ void KisCustomImageWidget::saveAsPredefined()
+     QFile f(saveLocation + '/' + fileName.replace(' ', '_').replace('(', '_').replace(')', '_').replace(':', '_') + ".predefinedimage");
+ 
+     if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+-        QMessageBox::warning(this, i18nc("@title:window", "Krita"),
++        QMessageBox::warning(this, QStringLiteral("TabPaint"),
+             i18n("Could not save %1.\nReason: %2.", f.fileName(), f.errorString()));
+         return;
+     }
+diff --git a/packaging/android/apk/src/org/krita/android/MainActivity.java b/packaging/android/apk/src/org/krita/android/MainActivity.java
+index 69fe04f955a508e3669360d9639093602947a298..01c736ca4e5e4a1a6d3863b4624c39daf5e1fd3f 100644
+--- a/packaging/android/apk/src/org/krita/android/MainActivity.java
++++ b/packaging/android/apk/src/org/krita/android/MainActivity.java
+@@ -108,7 +108,8 @@ public class MainActivity extends QtActivity {
+         if (intent != null) {
+             Uri fileUri = intent.getData();
+             if (fileUri != null) {
+-                return fileUri.toString();
++                // Older file managers send a plain file address; the native side wants its path.
++                return "file".equals(fileUri.getScheme()) ? fileUri.getPath() : fileUri.toString();
+             }
+             List<Uri> shared = getSharedImages(intent);
+             if (!shared.isEmpty()) {
+diff --git a/plugins/assistants/Assistants/kis_assistant_tool.cc b/plugins/assistants/Assistants/kis_assistant_tool.cc
+index 4a39984488957203bb049b476611ca5d3393bc9c..6aa45e05eaae4db9c1225aa89642f9f794961da2 100644
+--- a/plugins/assistants/Assistants/kis_assistant_tool.cc
++++ b/plugins/assistants/Assistants/kis_assistant_tool.cc
+@@ -1577,10 +1577,10 @@ void KisAssistantTool::loadAssistants()
+         assistant.clear();
+     }
+     if (xml.hasError()) {
+-        QMessageBox::warning(qApp->activeWindow(), i18nc("@title:window", "Krita"), xml.errorString());
++        QMessageBox::warning(qApp->activeWindow(), QStringLiteral("TabPaint"), xml.errorString());
+     }
+     if (errors) {
+-        QMessageBox::warning(qApp->activeWindow(), i18nc("@title:window", "Krita"), i18n("Errors were encountered. Not all assistants were successfully loaded."));
++        QMessageBox::warning(qApp->activeWindow(), QStringLiteral("TabPaint"), i18n("Errors were encountered. Not all assistants were successfully loaded."));
+     }
+ 
+     KUndo2Command *command = new EditAssistantsCommand(m_canvas, m_origAssistantList, KisPaintingAssistant::cloneAssistantList(m_canvas->paintingAssistantsDecoration()->assistants()));
+diff --git a/plugins/dockers/gamutmask/gamutmask_dock.cpp b/plugins/dockers/gamutmask/gamutmask_dock.cpp
+index 63d385608211372302b368d181f495b59b05eb92..85f5bd95bf7c1ef1449af885fcc041aed7419229 100644
+--- a/plugins/dockers/gamutmask/gamutmask_dock.cpp
++++ b/plugins/dockers/gamutmask/gamutmask_dock.cpp
+@@ -290,7 +290,7 @@ int GamutMaskDock::getUserFeedback(QString text, QString informativeText,
+                                    QMessageBox::Icon severity)
+ {
+     QMessageBox msgBox;
+-    msgBox.setWindowTitle(i18nc("@title:window", "Krita"));
++    msgBox.setWindowTitle(QStringLiteral("TabPaint"));
+     msgBox.setText(QString("<p><b>%1</b></p>").arg(text));
+     msgBox.setInformativeText(informativeText);
+     msgBox.setStandardButtons(buttons);
+diff --git a/plugins/dockers/logdocker/LogDockerDock.cpp b/plugins/dockers/logdocker/LogDockerDock.cpp
+index c2ecf7772828accb2d5ccfd4ea0cbafd74544f2d..9658deae0704888e1bc72aae4ea68a1b562ebff8 100644
+--- a/plugins/dockers/logdocker/LogDockerDock.cpp
++++ b/plugins/dockers/logdocker/LogDockerDock.cpp
+@@ -108,7 +108,7 @@ void LogDockerDock::saveLog()
+             f.write(txtLogViewer->document()->toPlainText().toUtf8());
+             f.close();
+         } else {
+-            QMessageBox::warning(this, i18nc("@title:window", "Krita"),
++            QMessageBox::warning(this, QStringLiteral("TabPaint"),
+                 i18n("Could not save %1.\nReason: %2.", f.fileName(), f.errorString()));
+         }
+     }
+diff --git a/plugins/dockers/storyboarddocker/DlgExportStoryboard.cpp b/plugins/dockers/storyboarddocker/DlgExportStoryboard.cpp
+index 125b24a73f3ff716ec059af8b0b1b6cf0a823a42..4cc3d81639bedd06cde724f71b41653f48b32ddc 100644
+--- a/plugins/dockers/storyboarddocker/DlgExportStoryboard.cpp
++++ b/plugins/dockers/storyboarddocker/DlgExportStoryboard.cpp
+@@ -172,10 +172,10 @@ void DlgExportStoryboard::slotExportClicked()
+ {
+     if (m_page->exportPathFileRequester->fileName().isEmpty()) {
+         if (m_format == ExportFormat::PDF) {
+-            QMessageBox::warning(this, i18nc("@title:window", "Krita"), i18n("Please enter a file name to export to."));
++            QMessageBox::warning(this, QStringLiteral("TabPaint"), i18n("Please enter a file name to export to."));
+         }
+         else {
+-            QMessageBox::warning(this, i18nc("@title:window", "Krita"), i18n("Please enter a directory to export to."));
++            QMessageBox::warning(this, QStringLiteral("TabPaint"), i18n("Please enter a directory to export to."));
+         }
+         return;
+     }
+@@ -184,7 +184,7 @@ void DlgExportStoryboard::slotExportClicked()
+ 
+         QDir dir(m_page->exportPathFileRequester->fileName());
+         if (!dir.exists()) {
+-            QMessageBox::warning(this, i18nc("@title:window", "Krita"), i18n("Please enter an existing directory."));
++            QMessageBox::warning(this, QStringLiteral("TabPaint"), i18n("Please enter an existing directory."));
+             return;
+         }
+ 
+@@ -211,12 +211,12 @@ void DlgExportStoryboard::slotExportClicked()
+     }
+ 
+     if (layoutSpecifiedBySvgFile() && m_page->svgTemplatePathFileRequester->fileName().isEmpty()) {
+-        QMessageBox::warning(this, i18nc("@title:window", "Krita"), i18n("Please choose svg file to specify the layout for exporting."));
++        QMessageBox::warning(this, QStringLiteral("TabPaint"), i18n("Please choose svg file to specify the layout for exporting."));
+         return;
+     }
+     QFileInfo fi(m_page->svgTemplatePathFileRequester->fileName());
+     if (layoutSpecifiedBySvgFile() && !fi.exists()) {
+-        QMessageBox::warning(this, i18nc("@title:window", "Krita"), i18n("The SVG file to specify layout doesn't exist. Please choose an existing SVG file."));
++        QMessageBox::warning(this, QStringLiteral("TabPaint"), i18n("The SVG file to specify layout doesn't exist. Please choose an existing SVG file."));
+         return;
+     }
+ 
+diff --git a/plugins/dockers/storyboarddocker/StoryboardDockerDock.cpp b/plugins/dockers/storyboarddocker/StoryboardDockerDock.cpp
+index cb9c4e0ddf04b923050cba2adb6e9e071cb23b2c..7ecba33f77b21f709e46ff19b47487092e057795 100644
+--- a/plugins/dockers/storyboarddocker/StoryboardDockerDock.cpp
++++ b/plugins/dockers/storyboarddocker/StoryboardDockerDock.cpp
+@@ -428,7 +428,7 @@ void StoryboardDockerDock::slotExport(ExportFormat format)
+         QModelIndex lastIndex  = m_storyboardModel->index(m_storyboardModel->rowCount() - 1, 0);
+ 
+         if (!firstIndex.isValid() || !lastIndex.isValid()) {
+-            QMessageBox::warning((QWidget*)(&dlg), i18nc("@title:window", "Krita"), i18n("Please enter correct range. There are no panels in the range of frames provided."));
++            QMessageBox::warning((QWidget*)(&dlg), QStringLiteral("TabPaint"), i18n("Please enter correct range. There are no panels in the range of frames provided."));
+             return;
+         }
+ 
+@@ -437,7 +437,7 @@ void StoryboardDockerDock::slotExport(ExportFormat format)
+ 
+         int numBoards = lastItemRow - firstItemRow + 1;
+         if (numBoards <= 0) {
+-            QMessageBox::warning((QWidget*)(&dlg), i18nc("@title:window", "Krita"), i18n("Please enter correct range. There are no panels in the range of frames provided."));
++            QMessageBox::warning((QWidget*)(&dlg), QStringLiteral("TabPaint"), i18n("Please enter correct range. There are no panels in the range of frames provided."));
+             return;
+         }
+ 
+diff --git a/plugins/extensions/imagesplit/imagesplit.cpp b/plugins/extensions/imagesplit/imagesplit.cpp
+index 636e4797e4e60e7d26809e4404b1cffdbd36f771..28260224ff938f7b5b090ce183272e32975a6461 100644
+--- a/plugins/extensions/imagesplit/imagesplit.cpp
++++ b/plugins/extensions/imagesplit/imagesplit.cpp
+@@ -71,9 +71,9 @@ bool Imagesplit::saveAsImage(const QRect &imgSize, const QString &mimeType, cons
+     document->setFileBatchMode(true);
+     if (!document->exportDocumentSync(url, mimeType.toLatin1())) {
+         if (document->errorMessage().isEmpty()) {
+-            QMessageBox::critical(qApp->activeWindow(), i18nc("@title:window", "Krita"), i18n("Could not save\n%1", document->localFilePath()));
++            QMessageBox::critical(qApp->activeWindow(), QStringLiteral("TabPaint"), i18n("Could not save\n%1", document->localFilePath()));
+         } else {
+-            QMessageBox::critical(qApp->activeWindow(), i18nc("@title:window", "Krita"), i18n("Could not save %1\nReason: %2", document->localFilePath(), document->errorMessage()));
++            QMessageBox::critical(qApp->activeWindow(), QStringLiteral("TabPaint"), i18n("Could not save %1\nReason: %2", document->localFilePath(), document->errorMessage()));
+         }
+         return false;
+     }
+diff --git a/plugins/extensions/qmic/QMic.cpp b/plugins/extensions/qmic/QMic.cpp
+index 83ec45e718ab849718510f898ff8e5fbda01dc83..0fbb9f59c7f4b50fa6e3a8aefa5a0e01f772e535 100644
+--- a/plugins/extensions/qmic/QMic.cpp
++++ b/plugins/extensions/qmic/QMic.cpp
+@@ -51,7 +51,7 @@ void QMic::slotQMic(bool again)
+     // find the krita-gmic-qt plugin
+     const QList<KoJsonTrader::Plugin> offers = KoJsonTrader::instance()->query("Krita/GMic", QString());
+     if (offers.isEmpty()) {
+-        QMessageBox::warning(qApp->activeWindow(), i18nc("@title:window", "Krita"), i18n("The GMic plugin is not installed or could not be loaded."));
++        QMessageBox::warning(qApp->activeWindow(), QStringLiteral("TabPaint"), i18n("The GMic plugin is not installed or could not be loaded."));
+         return;
+     }
+ 
+@@ -76,7 +76,7 @@ void QMic::slotQMic(bool again)
+     }
+ 
+     if (!plugin) {
+-        QMessageBox::warning(qApp->activeWindow(), i18nc("@title:window", "Krita"), i18n("Krita cannot launch the gmic-qt plugin. No bundled library found."));
++        QMessageBox::warning(qApp->activeWindow(), QStringLiteral("TabPaint"), i18n("Krita cannot launch the gmic-qt plugin. No bundled library found."));
+         return;
+     }
+ 
+diff --git a/plugins/extensions/resourcemanager/dlg_bundle_manager.cpp b/plugins/extensions/resourcemanager/dlg_bundle_manager.cpp
+index 49921a3b4940b00c5f5de38c247538684ce15509..10b0277da18c7474dad92e3ec7599a1ebf196ca4 100644
+--- a/plugins/extensions/resourcemanager/dlg_bundle_manager.cpp
++++ b/plugins/extensions/resourcemanager/dlg_bundle_manager.cpp
+@@ -196,12 +196,12 @@ void DlgBundleManager::done(int res)
+ 
+         if (!mw->checkPaintOpAvailable()) {
+             warning += i18n("\nThere are no brush presets available. Please enable a bundle that has presets before continuing.\nIf there are no bundles, please import a bundle before continuing.");
+-            QMessageBox::critical(this, i18nc("@title:window", "Krita"), warning);
++            QMessageBox::critical(this, QStringLiteral("TabPaint"), warning);
+             return;
+         }
+ 
+         if (!mw->checkActiveBundlesAvailable()) {
+-            QMessageBox::warning(this, i18nc("@title:window", "Krita"), warning + i18n("\nOnly your local resources are available."));
++            QMessageBox::warning(this, QStringLiteral("TabPaint"), warning + i18n("\nOnly your local resources are available."));
+         }
+     }
+     KoDialog::done(res);
+@@ -228,7 +228,7 @@ void DlgBundleManager::addBundle()
+                     cursorLock.unlock();
+                     qWarning() << "Attempted to import an invalid bundle!" << filename;
+                     QMessageBox::warning(this,
+-                                         i18nc("@title:window", "Krita"),
++                                         QStringLiteral("TabPaint"),
+                                          i18n("Could not load bundle %1.", filename));
+                     continue;
+                 }
+@@ -294,7 +294,7 @@ void DlgBundleManager::editBundle()
+                     qApp->restoreOverrideCursor();
+                     qWarning() << "Attempted to edit an invalid bundle!" << filename;
+                     QMessageBox::warning(this,
+-                                         i18nc("@title:window", "Krita"),
++                                         QStringLiteral("TabPaint"),
+                                          i18n("Could not load bundle %1.", filename));
+                     qApp->setOverrideCursor(Qt::BusyCursor);
+                     continue;
+@@ -354,12 +354,12 @@ void DlgBundleManager::toggleBundle()
+             button(KoDialog::Close)->setEnabled(false);
+ 
+             warning += i18n("\nThere are no brush presets available. Please enable a bundle that has presets before continuing.\nIf there are no bundles, please import a bundle before continuing.");
+-            QMessageBox::critical(this, i18nc("@title:window", "Krita"), warning);
++            QMessageBox::critical(this, QStringLiteral("TabPaint"), warning);
+             return;
+         }
+ 
+         if (!mw->checkActiveBundlesAvailable()) {
+-            QMessageBox::warning(this, i18nc("@title:window", "Krita"), warning + i18n("\nOnly your local resources are available."));
++            QMessageBox::warning(this, QStringLiteral("TabPaint"), warning + i18n("\nOnly your local resources are available."));
+         }
+     }
+     button(KoDialog::Close)->setEnabled(true);
+diff --git a/plugins/extensions/resourcemanager/dlg_create_bundle.cpp b/plugins/extensions/resourcemanager/dlg_create_bundle.cpp
+index 17abc13bb66f82fb4474cf898ead303e3f063204..31e60e8b0946674c2b4431bfaf5b930e4a0d7c44 100644
+--- a/plugins/extensions/resourcemanager/dlg_create_bundle.cpp
++++ b/plugins/extensions/resourcemanager/dlg_create_bundle.cpp
+@@ -214,7 +214,7 @@ bool DlgCreateBundle::putResourcesInTheBundle(KoResourceBundleSP bundle)
+         if (usedFilenames.value({res->resourceType().first, prettyFilename}, 0) > 0) {
+             QMessageBox::warning(
+                 this,
+-                i18nc("@title:window", "Krita"),
++                QStringLiteral("TabPaint"),
+                 i18nc("Warning message", "More than one resource share the same file name '%1'. Please export them in separate bundles.", prettyFilename));
+             return false;
+         }
+@@ -316,14 +316,14 @@ void DlgCreateBundle::accept()
+ 
+     if (name.isEmpty()) {
+         m_pageMetadataInfo->showWarning();
+-        QMessageBox::warning(this, i18nc("@title:window", "Krita"), i18n("The resource bundle name cannot be empty."));
++        QMessageBox::warning(this, QStringLiteral("TabPaint"), i18n("The resource bundle name cannot be empty."));
+         return;
+     }
+     m_pageMetadataInfo->removeWarning();
+ 
+     if (m_pageBundleSaver->saveLocation().isEmpty() ){
+         m_pageBundleSaver->showWarning();
+-        QMessageBox::warning(this, i18nc("@title:window", "Krita"), i18n("The save location cannot be empty."));
++        QMessageBox::warning(this, QStringLiteral("TabPaint"), i18n("The save location cannot be empty."));
+         return;
+     }
+     else {
+@@ -355,7 +355,7 @@ void DlgCreateBundle::accept()
+             if (!m_bundle->save()) {
+                 m_pageBundleSaver->showWarning();
+                 QMessageBox::critical(this,
+-                    i18nc("@title:window", "Krita"),
++                    QStringLiteral("TabPaint"),
+                     i18n("Could not open '%1' for saving.", filename));
+                 m_bundle.reset();
+                 return;
+@@ -371,7 +371,7 @@ void DlgCreateBundle::accept()
+             if (!m_bundle->save()) {
+                 m_pageBundleSaver->showWarning();
+                 QMessageBox::critical(this,
+-                    i18nc("@title:window", "Krita"),
++                    QStringLiteral("TabPaint"),
+                     i18n("Could not open '%1' for saving.", filename));
+                 m_bundle.reset();
+                 return;
+diff --git a/plugins/filters/colorsfilters/kis_multichannel_filter_base.cpp b/plugins/filters/colorsfilters/kis_multichannel_filter_base.cpp
+index d967b5608b3aa51eb134743e827418f591e6c9e1..f800634550b3826ddc02665c45f54dd3325a207b 100644
+--- a/plugins/filters/colorsfilters/kis_multichannel_filter_base.cpp
++++ b/plugins/filters/colorsfilters/kis_multichannel_filter_base.cpp
+@@ -485,7 +485,7 @@ void KisMultiChannelConfigWidget::setConfiguration(const KisPropertiesConfigurat
+             return;
+         }
+     } else if (cfg->curves().size() > m_virtualChannels.size()) {
+-        QMessageBox::warning(this, i18nc("@title:window", "Krita"), i18n("The current configuration was created for a different colorspace and cannot be used. All curves will be reset."));
++        QMessageBox::warning(this, QStringLiteral("TabPaint"), i18n("The current configuration was created for a different colorspace and cannot be used. All curves will be reset."));
+         warnKrita << "WARNING: trying to load a curve with invalid number of channels!";
+         warnKrita << "WARNING:   expected:" << m_virtualChannels.size();
+         warnKrita << "WARNING:        got:" << cfg->curves().size();
+diff --git a/plugins/filters/levelfilter/KisLevelsConfigWidget.cpp b/plugins/filters/levelfilter/KisLevelsConfigWidget.cpp
+index 2bf5aa5f5c196d5b05fd52c09b976b52ec4fb60e..94555965d45e1edc2d4c9160209b36c4750ef71d 100644
+--- a/plugins/filters/levelfilter/KisLevelsConfigWidget.cpp
++++ b/plugins/filters/levelfilter/KisLevelsConfigWidget.cpp
+@@ -160,7 +160,7 @@ void KisLevelsConfigWidget::setConfiguration(const KisPropertiesConfigurationSP
+             KIS_SAFE_ASSERT_RECOVER_RETURN(defaultFilterConfig);
+ 
+             if (filterConfig->levelsCurves().size() > m_virtualChannels.size()) {
+-                QMessageBox::warning(this, i18nc("@title:window", "Krita"), i18n("The current configuration was created for a different colorspace and cannot be used.\nThe channels will be reset."));
++                QMessageBox::warning(this, QStringLiteral("TabPaint"), i18n("The current configuration was created for a different colorspace and cannot be used.\nThe channels will be reset."));
+                 warnKrita << "WARNING: trying to load levels info with invalid number of channels!";
+                 warnKrita << "WARNING:   expected:" << m_virtualChannels.size();
+                 warnKrita << "WARNING:        got:" << filterConfig->levelsCurves().size();
+diff --git a/plugins/tools/defaulttool/defaulttool/DefaultTool.cpp b/plugins/tools/defaulttool/defaulttool/DefaultTool.cpp
+index c9a27a77ea36ded3d20918adc5f86baf3590beac..7bd67760c947f28b28948deda3c016cc950c9aed 100644
+--- a/plugins/tools/defaulttool/defaulttool/DefaultTool.cpp
++++ b/plugins/tools/defaulttool/defaulttool/DefaultTool.cpp
+@@ -229,7 +229,7 @@ private:
+ 
+     KoShape* onlyEditableShape() const {
+         KoSelection *selection = q->koSelection();
+-        QList<KoShape*> shapes = selection->selectedEditableShapes();
++        QList<KoShape*> shapes = selection ? selection->selectedEditableShapes() : QList<KoShape*>();
+ 
+         KoShape *shape = 0;
+         if (shapes.size() == 1) {
+@@ -350,7 +350,7 @@ private:
+     KoShape* onlyEditableShape() const {
+         // FIXME: copy of KoShapeGradientHandles
+         KoSelection *selection = q->koSelection();
+-        QList<KoShape*> shapes = selection->selectedEditableShapes();
++        QList<KoShape*> shapes = selection ? selection->selectedEditableShapes() : QList<KoShape*>();
+ 
+         KoShape *shape = 0;
+         if (shapes.size() == 1) {
+@@ -534,7 +534,7 @@ void DefaultTool::slotResetMeshGradientState()
+ 
+ void DefaultTool::slotChangeTextType(int index)
+ {
+-    QList<KoShape *> shapes = koSelection()->selectedShapes();
++    QList<KoShape *> shapes = koSelection() ? koSelection()->selectedShapes() : QList<KoShape *>();
+ 
+     if (shapes.isEmpty()) return;
+ 
+@@ -1276,7 +1276,7 @@ bool DefaultTool::moveSelection(int direction, Qt::KeyboardModifiers modifiers)
+             y /= 5;
+         }
+ 
+-        QList<KoShape *> shapes = koSelection()->selectedEditableShapes();
++        QList<KoShape *> shapes = koSelection() ? koSelection()->selectedEditableShapes() : QList<KoShape *>();
+ 
+         if (!shapes.isEmpty()) {
+             canvas()->addCommand(new KoShapeMoveCommand(shapes, QPointF(x, y)));
+@@ -1328,7 +1328,7 @@ QRectF DefaultTool::decorationsRect() const
+ void DefaultTool::copy() const
+ {
+     // all the selected shapes, not only editable!
+-    QList<KoShape *> shapes = koSelection()->selectedShapes();
++    QList<KoShape *> shapes = koSelection() ? koSelection()->selectedShapes() : QList<KoShape *>();
+ 
+     if (!shapes.isEmpty()) {
+         KoDrag drag;
+@@ -1340,6 +1340,7 @@ void DefaultTool::copy() const
+ void DefaultTool::deleteSelection()
+ {
+     QList<KoShape *> shapes;
++    if (!koSelection()) return;
+     foreach (KoShape *s, koSelection()->selectedShapes()) {
+         if (s->isGeometryProtected()) {
+             continue;
+@@ -2345,7 +2346,7 @@ void DefaultTool::addTransformActions(QMenu *menu) const {
+ 
+ void DefaultTool::explicitUserStrokeEndRequest()
+ {
+-    QList<KoShape *> shapes = koSelection()->selectedEditableShapesAndDelegates();
++    QList<KoShape *> shapes = koSelection() ? koSelection()->selectedEditableShapesAndDelegates() : QList<KoShape *>();
+     QString tool = KoToolManager::instance()->preferredToolForSelection(shapes);
+     QTimer::singleShot(0, [tool = std::move(tool)]() {
+         KoToolManager::instance()->switchToolRequested(tool);
+diff --git a/plugins/tools/defaulttool/defaulttool/DefaultToolGeometryWidget.cpp b/plugins/tools/defaulttool/defaulttool/DefaultToolGeometryWidget.cpp
+index 51213ff8d1cbf35741c0d84a8704dbd04ae39ba1..58c72c65d8f718c2e80c5d1324bcd1bf4c373916 100644
+--- a/plugins/tools/defaulttool/defaulttool/DefaultToolGeometryWidget.cpp
++++ b/plugins/tools/defaulttool/defaulttool/DefaultToolGeometryWidget.cpp
+@@ -152,6 +152,8 @@ QRectF calculateSelectionBounds(KoSelection *selection,
+                                 bool useGlobalSize,
+                                 QList<KoShape*> *outShapes = 0)
+ {
++    if (!selection) return QRectF();
++
+     QList<KoShape*> shapes = selection->selectedEditableShapes();
+ 
+     KoShape *shape = shapes.size() == 1 ? shapes.first() : selection;
+@@ -199,6 +201,7 @@ void DefaultToolGeometryWidget::slotUpdateCheckboxes()
+     if (!isVisible()) return;
+ 
+     KoSelection *selection = m_tool->canvas()->selectedShapesProxy()->selection();
++    if (!selection) return; // no vector layer is active
+     QList<KoShape*> shapes = selection->selectedEditableShapes();
+ 
+     KoShapeGroup *onlyGroupShape = 0;
+@@ -225,6 +228,7 @@ void DefaultToolGeometryWidget::slotUpdateCheckboxes()
+ void DefaultToolGeometryWidget::slotAspectButtonToggled()
+ {
+     KoSelection *selection = m_tool->canvas()->selectedShapesProxy()->selection();
++    if (!selection) return; // no vector layer is active
+     QList<KoShape*> shapes = selection->selectedEditableShapes();
+ 
+     KUndo2Command *cmd =
+@@ -238,6 +242,7 @@ void DefaultToolGeometryWidget::slotUpdateAspectButton()
+     if (!isVisible()) return;
+ 
+     KoSelection *selection = m_tool->canvas()->selectedShapesProxy()->selection();
++    if (!selection) return; // no vector layer is active
+     QList<KoShape*> shapes = selection->selectedEditableShapes();
+ 
+     bool hasKeepAspectRatio = false;
+@@ -285,6 +290,7 @@ void DefaultToolGeometryWidget::slotUpdateAspectButton()
+ void DefaultToolGeometryWidget::slotOpacitySliderChanged(qreal newOpacity)
+ {
+     KoSelection *selection = m_tool->canvas()->selectedShapesProxy()->selection();
++    if (!selection) return; // no vector layer is active
+     QList<KoShape*> shapes = selection->selectedEditableShapes();
+     if (shapes.isEmpty()) return;
+ 
+@@ -299,6 +305,7 @@ void DefaultToolGeometryWidget::slotUpdateOpacitySlider()
+     if (!isVisible()) return;
+ 
+     KoSelection *selection = m_tool->canvas()->selectedShapesProxy()->selection();
++    if (!selection) return; // no vector layer is active
+     QList<KoShape*> shapes = selection->selectedEditableShapes();
+ 
+     dblOpacity->setSelection(shapes);
+@@ -307,6 +314,7 @@ void DefaultToolGeometryWidget::slotUpdateOpacitySlider()
+ void DefaultToolGeometryWidget::slotPaintOrderChanged()
+ {
+     KoSelection *selection = m_tool->canvas()->selectedShapesProxy()->selection();
++    if (!selection) return; // no vector layer is active
+     QList<KoShape*> shapes = selection->selectedEditableShapes();
+     if (shapes.isEmpty()) return;
+ 
+@@ -349,6 +357,7 @@ void DefaultToolGeometryWidget::slotUpdatePaintOrder() {
+     if (!isVisible()) return;
+ 
+     KoSelection *selection = m_tool->canvas()->selectedShapesProxy()->selection();
++    if (!selection) return; // no vector layer is active
+     QList<KoShape*> shapes = selection->selectedEditableShapes();
+ 
+     if (!shapes.isEmpty()) {
+@@ -374,6 +383,7 @@ void DefaultToolGeometryWidget::slotUpdateSizeBoxes(bool updateAspect)
+     const KoFlake::AnchorPosition anchor = positionSelector->value();
+ 
+     KoSelection *selection = m_tool->canvas()->selectedShapesProxy()->selection();
++    if (!selection) return; // no vector layer is active
+     const QRectF bounds = calculateSelectionBounds(selection, anchor, useGlobalSize);
+ 
+     const bool hasSizeConfiguration = !bounds.isNull();
+@@ -405,6 +415,7 @@ void DefaultToolGeometryWidget::slotUpdatePositionBoxes()
+     const KoFlake::AnchorPosition anchor = positionSelector->value();
+ 
+     KoSelection *selection = m_tool->canvas()->selectedShapesProxy()->selection();
++    if (!selection) return; // no vector layer is active
+     QRectF bounds = calculateSelectionBounds(selection, anchor, useGlobalSize);
+ 
+     const bool hasSizeConfiguration = !bounds.isNull();
+@@ -428,6 +439,7 @@ void DefaultToolGeometryWidget::slotRepositionShapes()
+ 
+     QList<KoShape*> shapes;
+     KoSelection *selection = m_tool->canvas()->selectedShapesProxy()->selection();
++    if (!selection) return; // no vector layer is active
+     QRectF bounds = calculateSelectionBounds(selection, anchor, useGlobalSize, &shapes);
+ 
+     if (bounds.isNull()) return;
+@@ -461,6 +473,7 @@ void DefaultToolGeometryWidget::slotResizeShapes()
+ 
+     QList<KoShape*> shapes;
+     KoSelection *selection = m_tool->canvas()->selectedShapesProxy()->selection();
++    if (!selection) return; // no vector layer is active
+     QRectF bounds = calculateSelectionBounds(selection, anchor, useGlobalSize, &shapes);
+ 
+     if (bounds.isNull()) return;
+diff --git a/plugins/tools/defaulttool/referenceimagestool/KisReferenceImageCollection.cpp b/plugins/tools/defaulttool/referenceimagestool/KisReferenceImageCollection.cpp
+index 70da1f4f1a73c1973f6459e6e9fbbec22e046fb7..2412c3d6de44bea5f2eee2071fafdcadeee674ea 100644
+--- a/plugins/tools/defaulttool/referenceimagestool/KisReferenceImageCollection.cpp
++++ b/plugins/tools/defaulttool/referenceimagestool/KisReferenceImageCollection.cpp
+@@ -92,7 +92,7 @@ bool KisReferenceImageCollection::load(QIODevice *io)
+     if (!failures.isEmpty()) {
+         QMessageBox::warning(
+                 0,
+-                i18nc("@title:window", "Krita"),
++                QStringLiteral("TabPaint"),
+                 i18n("The following reference images could not be loaded:\n%1", failures.join('\n')),
+                 QMessageBox::Ok, QMessageBox::Ok
+         );
+diff --git a/plugins/tools/defaulttool/referenceimagestool/ToolReferenceImages.cpp b/plugins/tools/defaulttool/referenceimagestool/ToolReferenceImages.cpp
+index 2a281640a7843080eae0ded793ebe0daea5e2f16..75e862127d82f1d65e61f8c99c762850ab6fb586 100644
+--- a/plugins/tools/defaulttool/referenceimagestool/ToolReferenceImages.cpp
++++ b/plugins/tools/defaulttool/referenceimagestool/ToolReferenceImages.cpp
+@@ -149,7 +149,7 @@ void ToolReferenceImages::pasteReferenceImage()
+         canvas()->addCommand(KisReferenceImagesLayer::addReferenceImages(document(), {reference}));
+     } else {
+         if (canvas()->canvasWidget()) {
+-            QMessageBox::critical(canvas()->canvasWidget(), i18nc("@title:window", "Krita"), i18n("Could not load reference image from clipboard"));
++            QMessageBox::critical(canvas()->canvasWidget(), QStringLiteral("TabPaint"), i18n("Could not load reference image from clipboard"));
+         }
+     }
+ }
+@@ -192,7 +192,7 @@ void ToolReferenceImages::loadReferenceImages()
+ 
+     QFile file(filename);
+     if (!file.open(QIODevice::ReadOnly)) {
+-        QMessageBox::critical(qApp->activeWindow(), i18nc("@title:window", "Krita"), i18n("Could not open '%1'.", filename));
++        QMessageBox::critical(qApp->activeWindow(), QStringLiteral("TabPaint"), i18n("Could not open '%1'.", filename));
+         return;
+     }
+ 
+@@ -213,7 +213,7 @@ void ToolReferenceImages::loadReferenceImages()
+ 
+         canvas()->addCommand(KisReferenceImagesLayer::addReferenceImages(document(), shapes));
+     } else {
+-        QMessageBox::critical(qApp->activeWindow(), i18nc("@title:window", "Krita"), i18n("Could not load reference images from '%1'.", filename));
++        QMessageBox::critical(qApp->activeWindow(), QStringLiteral("TabPaint"), i18n("Could not load reference images from '%1'.", filename));
+     }
+     file.close();
+ }
+@@ -248,7 +248,7 @@ void ToolReferenceImages::saveReferenceImages()
+ 
+     QFile file(filename);
+     if (!file.open(QIODevice::WriteOnly)) {
+-        QMessageBox::critical(qApp->activeWindow(), i18nc("@title:window", "Krita"), i18n("Could not open '%1' for saving.", filename));
++        QMessageBox::critical(qApp->activeWindow(), QStringLiteral("TabPaint"), i18n("Could not open '%1' for saving.", filename));
+         return;
+     }
+ 
+@@ -257,7 +257,7 @@ void ToolReferenceImages::saveReferenceImages()
+     file.close();
+ 
+     if (!ok) {
+-        QMessageBox::critical(qApp->activeWindow(), i18nc("@title:window", "Krita"), i18n("Failed to save reference images."));
++        QMessageBox::critical(qApp->activeWindow(), QStringLiteral("TabPaint"), i18n("Failed to save reference images."));
+     }
+ }
+ 
+diff --git a/plugins/tools/karbonplugins/tools/CalligraphyTool/KarbonCalligraphyOptionWidget.cpp b/plugins/tools/karbonplugins/tools/CalligraphyTool/KarbonCalligraphyOptionWidget.cpp
+index b89dd763b626a385eb0a477cbef04f9577c64e51..db8f889d66170441c371ae9d8e1b7fc729dd2939 100644
+--- a/plugins/tools/karbonplugins/tools/CalligraphyTool/KarbonCalligraphyOptionWidget.cpp
++++ b/plugins/tools/karbonplugins/tools/CalligraphyTool/KarbonCalligraphyOptionWidget.cpp
+@@ -224,7 +224,7 @@ void KarbonCalligraphyOptionWidget::saveProfileAs()
+ 
+         if (m_profiles.contains(name)) {
+             int ret = QMessageBox::warning(this,
+-                                           i18nc("@title:window", "Krita"),
++                                           QStringLiteral("TabPaint"),
+                                            i18n("A profile with that name already exists.\n"
+                                                 "Do you want to overwrite it?"),
+                     QMessageBox::Yes | QMessageBox::No | QMessageBox::Cancel, QMessageBox::Yes);
+diff --git a/plugins/tools/svgtexttool/SvgTextEditor.cpp b/plugins/tools/svgtexttool/SvgTextEditor.cpp
+index b7177937420360e6624a366c9fb6a1e750dcfba4..1b7caa62bda6f2ed067bf62111976cc3d3f30e18 100644
+--- a/plugins/tools/svgtexttool/SvgTextEditor.cpp
++++ b/plugins/tools/svgtexttool/SvgTextEditor.cpp
+@@ -385,7 +385,7 @@ void SvgTextEditor::setModified(bool modified)
+ void SvgTextEditor::dialogButtonClicked(QAbstractButton *button)
+ {
+     if (m_textEditorWidget.buttons->standardButton(button) == QDialogButtonBox::Discard) {
+-        if (QMessageBox::warning(this, i18nc("@title:window", "Krita"), i18n("You have modified the text. Discard changes?"), QMessageBox::Yes | QMessageBox::No) == QMessageBox::Yes) {
++        if (QMessageBox::warning(this, QStringLiteral("TabPaint"), i18n("You have modified the text. Discard changes?"), QMessageBox::Yes | QMessageBox::No) == QMessageBox::Yes) {
+             close();
+         }
+     }
+diff --git a/plugins/tools/svgtexttool/SvgTextTool.cpp b/plugins/tools/svgtexttool/SvgTextTool.cpp
+index 9c36e9254bc0687b4817c8e85ef07327b2b1c04f..1298aec73e77c758a78aaf6f401d72aa26239078 100644
+--- a/plugins/tools/svgtexttool/SvgTextTool.cpp
++++ b/plugins/tools/svgtexttool/SvgTextTool.cpp
+@@ -295,7 +295,7 @@ KoSvgTextShape *SvgTextTool::selectedShape() const
+     KIS_SAFE_ASSERT_RECOVER_RETURN_VALUE(canvas(), 0);
+     KIS_SAFE_ASSERT_RECOVER_RETURN_VALUE(canvas()->selectedShapesProxy(), 0);
+ 
+-    QList<KoShape*> shapes = koSelection()->selectedEditableShapes();
++    QList<KoShape*> shapes = koSelection() ? koSelection()->selectedEditableShapes() : QList<KoShape*>();
+     if (shapes.isEmpty()) return 0;
+ 
+     KoSvgTextShape *textShape = dynamic_cast<KoSvgTextShape*>(shapes.first());
+@@ -310,7 +310,7 @@ void SvgTextTool::showEditor()
+ 
+     if (!m_editor) {
+         m_editor = new SvgTextEditor(QApplication::activeWindow());
+-        m_editor->setWindowTitle(i18nc("@title:window", "Krita - Edit Text"));
++        m_editor->setWindowTitle(i18nc("@title:window", "Edit Text"));
+         m_editor->setWindowModality(Qt::ApplicationModal);
+         m_editor->setAttribute( Qt::WA_QuitOnClose, false );
+ 
+@@ -433,7 +433,7 @@ KoSvgTextProperties SvgTextTool::propertiesForNewText() const
+ 
+ void SvgTextTool::slotShapeSelectionChanged()
+ {
+-    QList<KoShape *> shapes = koSelection()->selectedEditableShapes();
++    QList<KoShape *> shapes = koSelection() ? koSelection()->selectedEditableShapes() : QList<KoShape *>();
+     if (shapes.size() == 1) {
+         KoSvgTextShape *textShape = selectedShape();
+         if (!textShape) {
+diff --git a/plugins/tools/tool_transform2/kis_free_transform_strategy_gsl_helpers.cpp b/plugins/tools/tool_transform2/kis_free_transform_strategy_gsl_helpers.cpp
+index c85d4beaec16ccf43751ea0210cf24bacd282481..4971b8b95c595c91ea78775bafbf753b2f374c3b 100644
+--- a/plugins/tools/tool_transform2/kis_free_transform_strategy_gsl_helpers.cpp
++++ b/plugins/tools/tool_transform2/kis_free_transform_strategy_gsl_helpers.cpp
+@@ -434,7 +434,7 @@ namespace GSL
+     void warnNoGSL()
+     {
+         QMessageBox::warning(qApp->activeWindow(),
+-                             i18nc("@title:window", "Krita"),
++                             QStringLiteral("TabPaint"),
+                              i18n("Krita was built without the support "
+                                   "of GNU Scientific Library, so you cannot scale "
+                                   "the selection with handles. Please compile "

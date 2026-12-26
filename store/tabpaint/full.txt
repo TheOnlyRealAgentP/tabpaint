@@ -1,0 +1,30 @@
+TabPaint is a painting studio for Android tablets: the real desktop program with all its brushes, layers and tools, with controls placed for a hand and a pen.
+
+It is an unofficial build of Krita 5.3.5, made from the original source code. It is not made, endorsed or supported by the Krita Foundation or KDE.
+
+WHAT YOU CAN DO
+• Paint with more than 100 brushes and make your own
+• Work with layers, masks, blend modes and layer styles
+• Draw comics, with panels, text and assistants for perspective
+• Animate frame by frame
+• Open and save Krita files (.kra) and Photoshop files (.psd), PNG, JPEG, TIFF, WebP and more
+• Work in color-managed RGB, CMYK and other color spaces, up to 32 bits per channel
+
+MADE TO FIT TABLETS
+• A bar at the edge of the picture for brush size, opacity, eraser, undo and redo. Move it to the side of your free hand.
+• Bigger menus, check boxes and tool buttons
+• S Pen and other pens with pressure, tilt and little delay
+• Share a finished picture straight to another app, or send a picture here from your gallery
+• Picks up unsaved work after a crash
+
+GOOD TO KNOW
+• Best on a tablet of 10 inches or more.
+• Needs a 64-bit ARM tablet with Android 7 or later.
+• Not in it yet: Python scripts, G'MIC filters, and opening PDF and camera raw files.
+
+YOUR FILES AND PRIVACY
+Files are opened and saved with Android's own file picker, so the app sees only what you choose. News from krita.org is off until you turn it on. There are no accounts, ads or tracking, and the developer receives nothing.
+
+FREE SOFTWARE
+Krita is made by the Krita community and released under the GNU General Public License, version 3. The complete source code of this app is at https://github.com/TheOnlyRealAgentP/tabpaint
+Krita is a trademark of the Krita Foundation. This app is independent of it.

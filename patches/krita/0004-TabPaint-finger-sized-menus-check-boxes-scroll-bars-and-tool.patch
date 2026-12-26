@@ -1,0 +1,366 @@
+TabPaint: finger-sized menus, check boxes, scroll bars and toolbox; bundle for Google Play
+
+
+diff --git a/build-tools/ci-scripts/build-android-package.py b/build-tools/ci-scripts/build-android-package.py
+index 50742f23c0700c96fc27f8b42f9f723f1b9530ea..4077e1fb5c21f5f7eb5dc410c6fdd229d6094368 100644
+--- a/build-tools/ci-scripts/build-android-package.py
++++ b/build-tools/ci-scripts/build-android-package.py
+@@ -87,7 +87,7 @@ if arguments.package_type != 'debug':
+         sys.exit(1)
+ 
+     if arguments.package_type == 'release':
+-        commandToRun = './gradlew assembleRelease'
++        commandToRun = './gradlew assembleRelease bundleRelease' # the bundle is for Google Play
+     elif arguments.package_type == 'nightly':
+         commandToRun = './gradlew assembleNightly'
+ 
+@@ -110,6 +110,9 @@ os.makedirs(packagingFolder)
+ for package in glob.glob(os.path.join(repackagePath, 'build', 'outputs', 'apk', '**', '*.apk'), recursive=True):
+     print( "## Found a package file: {}".format(package))
+     shutil.move(package, packagingFolder)
++for package in glob.glob(os.path.join(repackagePath, 'build', 'outputs', 'bundle', '**', '*.aab'), recursive=True):
++    print( "## Found a bundle: {}".format(package))
++    shutil.move(package, packagingFolder)
+ 
+ if arguments.archive_artifacts:
+     artifactsFolder = os.path.join(packagingFolder, 'krita_build_apk')
+diff --git a/krita/main.cc b/krita/main.cc
+index 506f926e3b94d5bb5e1f9f7a5cd70dfd43569565..10689ab2b469e6cc30bb0790dfce0c7cfa932348 100644
+--- a/krita/main.cc
++++ b/krita/main.cc
+@@ -752,9 +752,11 @@ if (!qEnvironmentVariableIsEmpty("KRITA_OPENGL_DEBUG")) {
+     dbgKrita << "PATH" << qgetenv("PATH");
+ #endif
+ 
++#ifndef Q_OS_ANDROID // an app is always installed, and the builder's folders are nobody's business
+     if (KisApplication::applicationDirPath().contains(KRITA_BUILD_DIR)) {
+         qFatal("FATAL: You're trying to run krita from the build location. You can only run Krita from the installation location.");
+     }
++#endif
+ 
+ #if defined HAVE_KCRASH
+     KCrash::initialize();
+diff --git a/libs/ui/KisApplication.cpp b/libs/ui/KisApplication.cpp
+index 7163b0ce45582e84dfb5dafe4c1f3be7592c33a5..6574899ebc9108fcd2f1c100e0c9afa5271b0e22 100644
+--- a/libs/ui/KisApplication.cpp
++++ b/libs/ui/KisApplication.cpp
+@@ -33,6 +33,7 @@
+ #include <QStringList>
+ #include <QStyle>
+ #include <QStyleFactory>
++#include <KisTouchStyle.h>
+ #include <QSysInfo>
+ #include <QTimer>
+ #include <QWidget>
+@@ -255,7 +256,7 @@ KisApplication::KisApplication(const QString &key, int &argc, char **argv)
+ #endif
+         if (!styles.contains(style()->objectName().toLower())) {
+             Q_FOREACH (const QString & style, styles) {
+-                if (!setStyle(style)) {
++                if (!KisTouchStyle::apply(style)) {
+                     qDebug() << "No" << style << "available.";
+                 }
+                 else {
+@@ -269,7 +270,7 @@ KisApplication::KisApplication(const QString &key, int &argc, char **argv)
+         KisConfig cfg(true);
+         QString widgetStyleFromConfig = cfg.widgetStyle();
+         if(widgetStyleFromConfig != "") {
+-            qApp->setStyle(widgetStyleFromConfig);
++            KisTouchStyle::apply(widgetStyleFromConfig);
+ #if (QT_VERSION < QT_VERSION_CHECK(6, 0, 0))
+         } else if (style()->objectName().toLower() == "macintosh") {
+             // if no configured style on macOS, default to Fusion
+@@ -282,6 +283,11 @@ KisApplication::KisApplication(const QString &key, int &argc, char **argv)
+         }
+ #endif
+ 
++#ifdef Q_OS_ANDROID
++        if (!dynamic_cast<KisTouchStyle *>(style())) {
++            KisTouchStyle::apply(style()->objectName());
++        }
++#endif
+     }
+     else {
+         qDebug() << "Style override disabled, using" << style()->objectName();
+diff --git a/libs/ui/KisMainWindow.cpp b/libs/ui/KisMainWindow.cpp
+index e799efc76fa44029b49580fa3ca874939b8e8720..d4bd0ef7baa0eaebec7c6cc9bbb6eb6e88082571 100644
+--- a/libs/ui/KisMainWindow.cpp
++++ b/libs/ui/KisMainWindow.cpp
+@@ -35,6 +35,7 @@
+ #include <QMessageBox>
+ #include <QStatusBar>
+ #include <QStyleFactory>
++#include <KisTouchStyle.h>
+ #include <QMenu>
+ #include <QMenuBar>
+ #include <KisMimeDatabase.h>
+@@ -2593,7 +2594,7 @@ void KisMainWindow::slotUpdateWidgetStyle()
+          if(d->actionMap.value(key)->isChecked()) {
+             cfg.setWidgetStyle(key);
+             qApp->setProperty(currentUnderlyingStyleNameProperty, key);
+-            qApp->setStyle(key);
++            KisTouchStyle::apply(key);
+ 
+             // When switching to a style that uses system colors, reset the theme
+ #ifndef Q_OS_HAIKU
+diff --git a/libs/ui/toolbox/KoToolBox.cpp b/libs/ui/toolbox/KoToolBox.cpp
+index ed772ca6f32714d40336efa96ae269d6ef13a538..ebe2d282002f700d8404a9a40085a99e1324b922 100644
+--- a/libs/ui/toolbox/KoToolBox.cpp
++++ b/libs/ui/toolbox/KoToolBox.cpp
+@@ -43,6 +43,10 @@ static int buttonSize(int screen)
+     KIS_SAFE_ASSERT_RECOVER_RETURN_VALUE(screen < QGuiApplication::screens().size() && screen >= 0, 16);
+ 
+     QRect rc = QGuiApplication::screens().at(screen)->availableGeometry();
++#ifdef Q_OS_ANDROID
++    // As large as fits: a finger needs more room than a mouse pointer.
++    return rc.height() >= 850 ? 26 : rc.height() >= 720 ? 22 : 16;
++#endif
+     if (rc.width() <= 1024) {
+         return 12;
+     }
+@@ -351,7 +355,7 @@ void KoToolBox::setupIconSizeMenu(QMenu *menu)
+ 
+         QActionGroup *sizeGroup = new QActionGroup(menu);
+         QList<int> sizes;
+-        sizes << 12 << 14 << 16 << 22 << 32 << 48 << 64; //<< 96 << 128 << 192 << 256;
++        sizes << 12 << 14 << 16 << 22 << 26 << 32 << 48 << 64; //<< 96 << 128 << 192 << 256;
+         Q_FOREACH (int i, sizes) {
+             QAction *action = menu->addAction(i18n("%1x%2", i, i), this, SLOT(slotContextIconSize()));
+             d->contextIconSizes.insert(action, i);
+diff --git a/libs/widgetutils/CMakeLists.txt b/libs/widgetutils/CMakeLists.txt
+index 6d44ab7f69bd6564e91cd506cdbf674d6b37b396..38b2fb1ca3453a184dab4a2bdcb13a13e93dcdfc 100644
+--- a/libs/widgetutils/CMakeLists.txt
++++ b/libs/widgetutils/CMakeLists.txt
+@@ -47,6 +47,7 @@ set(kritawidgetutils_LIB_SRCS
+     KisOptionButtonStrip.cpp
+     KisRepaintDebugger.cpp
+     KisMenuStyleDontCloseOnAlt.cpp
++    KisTouchStyle.cpp
+     KisSpinBoxI18nHelper.cpp
+     KisScreenMigrationTracker.cpp
+     KisRootSurfaceTrackerBase.cpp
+diff --git a/libs/widgetutils/KisMenuStyleDontCloseOnAlt.cpp b/libs/widgetutils/KisMenuStyleDontCloseOnAlt.cpp
+index 91cdecd7dafc0535cdebfcb9418d2f83c53c0de6..a794d82987e91cb05911c14b3b7aae21b1b7e308 100644
+--- a/libs/widgetutils/KisMenuStyleDontCloseOnAlt.cpp
++++ b/libs/widgetutils/KisMenuStyleDontCloseOnAlt.cpp
+@@ -5,10 +5,8 @@
+  */
+ #include "KisMenuStyleDontCloseOnAlt.h"
+ 
+-#include <QStyleFactory>
+-
+ KisMenuStyleDontCloseOnAlt::KisMenuStyleDontCloseOnAlt(QStyle *baseStyle)
+-    : QProxyStyle(QStyleFactory::create(baseStyle->objectName()))
++    : KisTouchStyle(baseStyle->objectName())
+ {
+ }
+ 
+@@ -18,5 +16,5 @@ int KisMenuStyleDontCloseOnAlt::styleHint(StyleHint hint, const QStyleOption *op
+         return false;
+     }
+ 
+-    return QProxyStyle::styleHint(hint, option, widget, returnData);
++    return KisTouchStyle::styleHint(hint, option, widget, returnData);
+ }
+diff --git a/libs/widgetutils/KisMenuStyleDontCloseOnAlt.h b/libs/widgetutils/KisMenuStyleDontCloseOnAlt.h
+index 8c0dd48c4210938d6206a39454f02e59d8e50585..8378a82984b45a734f568252009129a2ddf6788b 100644
+--- a/libs/widgetutils/KisMenuStyleDontCloseOnAlt.h
++++ b/libs/widgetutils/KisMenuStyleDontCloseOnAlt.h
+@@ -7,7 +7,7 @@
+ #define KISMENUSTYLEDONTCLOSEONALT_H
+ 
+ #include "kritawidgetutils_export.h"
+-#include <QProxyStyle>
++#include "KisTouchStyle.h"
+ 
+ 
+ /**
+@@ -16,7 +16,7 @@
+  * so we need to ensure that the menu is not closed when that key is
+  * pressed.
+  */
+-class KRITAWIDGETUTILS_EXPORT KisMenuStyleDontCloseOnAlt : public QProxyStyle
++class KRITAWIDGETUTILS_EXPORT KisMenuStyleDontCloseOnAlt : public KisTouchStyle
+ {
+ public:
+     KisMenuStyleDontCloseOnAlt(QStyle *baseStyle);
+diff --git a/libs/widgetutils/KisTouchStyle.cpp b/libs/widgetutils/KisTouchStyle.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..189b9a788b4f7b5f7d60d991fc89f2f27b328a54
+--- /dev/null
++++ b/libs/widgetutils/KisTouchStyle.cpp
+@@ -0,0 +1,92 @@
++/*
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ */
++#include "KisTouchStyle.h"
++
++#include <QApplication>
++#include <QStyleFactory>
++#include <QStyleOption>
++#include <QWidget>
++
++KisTouchStyle::KisTouchStyle(const QString &styleName)
++    : QProxyStyle(QStyleFactory::create(styleName))
++{
++    // The rest of the program knows styles by this name.
++    setObjectName(styleName.toLower());
++}
++
++bool KisTouchStyle::apply(const QString &styleName)
++{
++#ifdef Q_OS_ANDROID
++    if (!QStyleFactory::keys().contains(styleName, Qt::CaseInsensitive)) {
++        return false;
++    }
++    qApp->setStyle(new KisTouchStyle(styleName));
++    return true;
++#else
++    return qApp->setStyle(styleName);
++#endif
++}
++
++int KisTouchStyle::pixelMetric(PixelMetric metric, const QStyleOption *option, const QWidget *widget) const
++{
++    const int normal = QProxyStyle::pixelMetric(metric, option, widget);
++#ifdef Q_OS_ANDROID
++    switch (metric) {
++    case PM_ScrollBarExtent:
++        return qMax(normal, 20);
++    case PM_ScrollBarSliderMin:
++        return qMax(normal, 48);
++    case PM_IndicatorWidth:
++    case PM_IndicatorHeight:
++    case PM_ExclusiveIndicatorWidth:
++    case PM_ExclusiveIndicatorHeight:
++        return qMax(normal, 20);
++    case PM_DockWidgetSeparatorExtent:
++    case PM_SplitterWidth:
++        return qMax(normal, 10);
++    case PM_DockWidgetTitleBarButtonMargin:
++        return qMax(normal, 5);
++    case PM_TabBarTabVSpace:
++        return normal + 8;
++    default:
++        break;
++    }
++#endif
++    return normal;
++}
++
++QSize KisTouchStyle::sizeFromContents(ContentsType type, const QStyleOption *option, const QSize &size, const QWidget *widget) const
++{
++    QSize result = QProxyStyle::sizeFromContents(type, option, size, widget);
++#ifdef Q_OS_ANDROID
++    switch (type) {
++    case CT_MenuItem: {
++        const QStyleOptionMenuItem *item = qstyleoption_cast<const QStyleOptionMenuItem *>(option);
++        if (item && item->menuItemType != QStyleOptionMenuItem::Separator) {
++            result.setHeight(qMax(result.height(), 36));
++        }
++        break;
++    }
++    case CT_MenuBarItem:
++        result = QSize(result.width() + 6, qMax(result.height(), 32));
++        break;
++    case CT_CheckBox:
++    case CT_RadioButton:
++        result.setHeight(qMax(result.height(), 28));
++        break;
++    case CT_PushButton:
++        result.setHeight(qMax(result.height(), 32));
++        break;
++    case CT_ItemViewItem:
++        // Only the lists that combo boxes open. Dockers choose the size of their own rows.
++        if (widget && widget->parentWidget() && widget->parentWidget()->inherits("QComboBoxPrivateContainer")) {
++            result.setHeight(qMax(result.height(), 36));
++        }
++        break;
++    default:
++        break;
++    }
++#endif
++    return result;
++}
+diff --git a/libs/widgetutils/KisTouchStyle.h b/libs/widgetutils/KisTouchStyle.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..8d1bb5114a575a97b467bd277d976b39cb089236
+--- /dev/null
++++ b/libs/widgetutils/KisTouchStyle.h
+@@ -0,0 +1,28 @@
++/*
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ */
++#ifndef KISTOUCHSTYLE_H
++#define KISTOUCHSTYLE_H
++
++#include "kritawidgetutils_export.h"
++#include <QProxyStyle>
++
++/**
++ * Gives menus, check boxes, tabs, scroll bars and the borders between dockers
++ * a size that a finger can hit. It draws nothing itself: the look stays that
++ * of the style below it. Outside Android it changes nothing.
++ */
++class KRITAWIDGETUTILS_EXPORT KisTouchStyle : public QProxyStyle
++{
++public:
++    /// \p styleName is a name from QStyleFactory::keys()
++    explicit KisTouchStyle(const QString &styleName);
++
++    int pixelMetric(PixelMetric metric, const QStyleOption *option = nullptr, const QWidget *widget = nullptr) const override;
++    QSize sizeFromContents(ContentsType type, const QStyleOption *option, const QSize &size, const QWidget *widget = nullptr) const override;
++
++    /// Use the style for the whole program. False if there is no such style.
++    static bool apply(const QString &styleName);
++};
++
++#endif // KISTOUCHSTYLE_H
+diff --git a/packaging/android/apk/build.gradle b/packaging/android/apk/build.gradle
+index 46d34e31dd2947fe409c930b408bd724a6ce04c3..0ca6130c38170e82e864b0fcb9bfeacbd69664e9 100644
+--- a/packaging/android/apk/build.gradle
++++ b/packaging/android/apk/build.gradle
+@@ -81,6 +81,15 @@ tasks.register('copyLibs', Copy) {
+     rename('^krita(.*).so$', 'lib_krita$1.so')
+ }
+ 
++// Android installs only files named lib*.so, and Qt finds its plugins by this name.
++tasks.register('copyImageFormats', Copy) {
++    dependsOn('configure', 'copyLibs')
++    from "$installPrefix/plugins/imageformats"
++    into "libs/$abi"
++    include 'kimg_*.so'
++    rename('^kimg_(.*)$', 'libplugins_imageformats_kimg_$1')
++}
++
+ // copy MLT plugins and rename
+ // them to start with `lib_`
+ tasks.register('copyMltPlugins', Copy) {
+@@ -157,6 +166,10 @@ android {
+     packagingOptions {
+         jniLibs {
+             useLegacyPackaging = true
++            // Copied again above, under a name that Android installs.
++            excludes += '**/kimg_*.so'
++            // Gettext's own tools, which run on the computer that builds the app.
++            excludes += ['**/libasprintf*.so', '**/libgettext*.so', '**/libtextstyle*.so', '**/preloadable_libintl.so']
+         }
+     }
+ 
+@@ -261,6 +274,7 @@ android {
+     configure.finalizedBy(writeConfig)
+     configure.finalizedBy(copyLibs)
+     configure.finalizedBy(copyMltPlugins)
++    configure.finalizedBy(copyImageFormats)
+     configure.finalizedBy(copyFonts)
+     configure.finalizedBy(copyAssets)
+     configure.finalizedBy(copyLocaleFiles)
+@@ -269,7 +283,7 @@ android {
+     configure.finalizedBy(removeDuplicateAssets)
+ 
+     preBuild.dependsOn(configure)
+-    preBuild.dependsOn(copyLibs, copyMltPlugins, copyFonts, copyAssets, copyLocaleFiles, copySDLJar, copyExtraMltFiles, removeDuplicateAssets)
++    preBuild.dependsOn(copyLibs, copyMltPlugins, copyImageFormats, copyFonts, copyAssets, copyLocaleFiles, copySDLJar, copyExtraMltFiles, removeDuplicateAssets)
+ }
+ 
+ dependencies {

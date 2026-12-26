@@ -1,0 +1,237 @@
+KDE's Qt fork for Android (invent.kde.org/szaman/qtbase 80ee53e8d957): title bar with a close button for dialogs; room for the camera and system bars on Android 15 as well.
+
+diff --git a/src/android/jar/src/org/qtproject/qt5/android/QtLayout.java b/src/android/jar/src/org/qtproject/qt5/android/QtLayout.java
+index 6a42b0e..ac7ac2d 100644
+--- a/src/android/jar/src/org/qtproject/qt5/android/QtLayout.java
++++ b/src/android/jar/src/org/qtproject/qt5/android/QtLayout.java
+@@ -102,7 +102,7 @@ public class QtLayout extends ViewGroup
+ 
+     private void initializeInsets()
+     {
+-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.BAKLAVA) {
++        if (Build.VERSION.SDK_INT >= 35) { // apps for Android 16 already draw behind the bars and the camera on 15
+             try {
+                 setOnApplyWindowInsetsListener(new View.OnApplyWindowInsetsListener() {
+                     @Override
+diff --git a/src/plugins/platforms/android/qandroidplatformwindowmanager.cpp b/src/plugins/platforms/android/qandroidplatformwindowmanager.cpp
+index bb3bee4..1bb86d0 100644
+--- a/src/plugins/platforms/android/qandroidplatformwindowmanager.cpp
++++ b/src/plugins/platforms/android/qandroidplatformwindowmanager.cpp
+@@ -2,15 +2,22 @@
+ 
+ #include "qandroidplatformwindow.h"
+ #include "qandroidplatformbackingstore.h"
++#include "qandroidplatformscreen.h"
+ 
+ #include <private/qhighdpiscaling_p.h>
+ #include <QPainter>
+ #include <qbackingstore.h>
+ #include <qguiapplication.h>
++#include <qpa/qwindowsysteminterface.h>
++#include <qfontmetrics.h>
++#include <qpalette.h>
++#include <qscreen.h>
++#include <qpointer.h>
+ 
+ // In HighDPI
+-static const int paddingTop = 25;
+-static const int paddingLBR = 6; // left, bottom and right
++static const int paddingTop = 38; // tall enough for a finger
++static const int paddingLBR = 7; // left, bottom and right
++static const int closeButtonWidth = 48;
+ 
+ QAndroidPlatformWindowManager::QAndroidPlatformWindowManager(QAndroidPlatformWindow *window)
+     : QWindow(window->window()->parent())
+@@ -22,6 +29,11 @@ QAndroidPlatformWindowManager::QAndroidPlatformWindowManager(QAndroidPlatformWin
+     setFlags(Qt::Popup | Qt::FramelessWindowHint);
+     setMinimumSize(window->window()->minimumSize());
+     setMaximumSize(window->window()->maximumSize());
++
++    connect(window->window(), &QWindow::windowTitleChanged, this, [this]() { redraw(); });
++    connect(qApp, &QGuiApplication::paletteChanged, this, [this]() { redraw(); });
++    // rotation, split screen and DeX windows change the room there is
++    connect(window->window()->screen(), &QScreen::availableGeometryChanged, this, [this]() { fitToScreen(); });
+ }
+ 
+ QAndroidPlatformWindowManager::~QAndroidPlatformWindowManager()
+@@ -71,10 +83,17 @@ void QAndroidPlatformWindowManager::mousePressEvent(QMouseEvent *event)
+     m_realWindowOffset = m_startingPoint - m_realWindow->window()->geometry().topLeft();
+     m_startingGeometry = m_realWindow->window()->geometry();
+ 
+-    calculatePressArea(event->globalPos());
++    m_closePressed = closeButtonRect().contains(event->pos());
++    m_grabbedAction = NONE;
++    if (!m_closePressed) {
++        calculatePressArea(event->globalPos());
++    }
+ 
+     m_mousePressed = true;
+     event->accept();
++    if (m_closePressed) {
++        redraw();
++    }
+ }
+ 
+ void QAndroidPlatformWindowManager::calculatePressArea(const QPoint &pos)
+@@ -97,7 +116,7 @@ void QAndroidPlatformWindowManager::calculatePressArea(const QPoint &pos)
+         m_grabbedAction = VERTICAL_RESIZE;
+     }
+ 
+-    int cornerPadding = 10; // this makes corners a bit easier to grab
++    int cornerPadding = 18; // this makes corners a bit easier to grab
+ 
+     if (QRect(childGeom.translated(-cornerPadding, -cornerPadding).bottomRight(),
+               QPoint(wmGeom.right() + 1, wmGeom.bottom() + 1))
+@@ -114,7 +133,7 @@ void QAndroidPlatformWindowManager::calculatePressArea(const QPoint &pos)
+ 
+ void QAndroidPlatformWindowManager::mouseMoveEvent(QMouseEvent *event)
+ {
+-    if (m_mousePressed) {
++    if (m_mousePressed && !m_closePressed) {
+         move(event->globalPos());
+         event->accept();
+     }
+@@ -122,10 +141,24 @@ void QAndroidPlatformWindowManager::mouseMoveEvent(QMouseEvent *event)
+ 
+ void QAndroidPlatformWindowManager::mouseReleaseEvent(QMouseEvent *event)
+ {
++    const bool close = m_closePressed && closeButtonRect().contains(event->pos());
++    const bool wasPressed = m_closePressed;
+     m_mousePressed = false;
++    m_closePressed = false;
+     m_grabbedAction = NONE;
+ 
+     event->accept();
++    if (close) {
++        // queued: closing deletes this object
++        QPointer<QWindow> window = m_realWindow->window();
++        QMetaObject::invokeMethod(qApp, [window]() {
++            if (window) {
++                QWindowSystemInterface::handleCloseEvent(window.data());
++            }
++        }, Qt::QueuedConnection);
++    } else if (wasPressed) {
++        redraw();
++    }
+ }
+ 
+ void QAndroidPlatformWindowManager::resizeEvent(QResizeEvent *event)
+@@ -135,11 +168,7 @@ void QAndroidPlatformWindowManager::resizeEvent(QResizeEvent *event)
+ 
+ void QAndroidPlatformWindowManager::showEvent(QShowEvent *event)
+ {
+-    if (m_realWindow->geometry().topLeft().y() < paddingTop) {
+-        QRect geom = m_realWindow->geometry();
+-        geom.translate(0, paddingTop);
+-        m_realWindow->setGeometry(geom);
+-    }
++    fitToScreen();
+ 
+     updateGeometry(m_realWindow->geometry());
+ 
+@@ -169,18 +198,78 @@ void QAndroidPlatformWindowManager::repaint()
+     QAndroidPlatformWindow *platformWindow = static_cast<QAndroidPlatformWindow *>(handle());
+     platformWindow->setBackingStore(m_backingStore);
+ 
++    const QPalette palette = QGuiApplication::palette();
++    const QColor window = palette.color(QPalette::Window);
++    const QColor text = palette.color(QPalette::WindowText);
++    const QColor bar = window.lightness() < 128 ? window.darker(140) : window.darker(112);
++    const QRect all(QPoint(), QHighDpi::fromNativePixels(childGeometry.size(), this));
++
+     QPainter painter(m_backingStore->paintDevice());
+-    painter.fillRect(0, 0, childGeometry.width(), childGeometry.height(), Qt::white);
+-    QPen pen(Qt::black);
+-    pen.setWidth(6);
+-    painter.setPen(pen);
+-    painter.drawRect(0, 0, childGeometry.width(), childGeometry.height());
++    painter.fillRect(0, 0, childGeometry.width(), childGeometry.height(), bar);
++    painter.scale(qreal(childGeometry.width()) / all.width(), qreal(childGeometry.height()) / all.height());
++    painter.setRenderHint(QPainter::Antialiasing);
++
++    QColor border = text;
++    border.setAlpha(90);
++    painter.setPen(QPen(border, 1));
++    painter.drawRect(QRectF(all).adjusted(0.5, 0.5, -0.5, -0.5));
++
++    QFont font = QGuiApplication::font();
++    font.setBold(true);
++    painter.setFont(font);
++    painter.setPen(text);
++    const QRect title(paddingLBR + 6, 0, all.width() - closeButtonWidth - paddingLBR - 12, paddingTop);
++    painter.drawText(title, Qt::AlignVCenter | Qt::AlignLeft,
++                     QFontMetrics(font).elidedText(m_realWindow->window()->title(), Qt::ElideRight, title.width()));
++
++    const QRect close = closeButtonRect();
++    if (m_closePressed) {
++        painter.fillRect(close.adjusted(0, 1, -1, 0), QColor(0xc4, 0x2b, 0x1c));
++        painter.setPen(QPen(Qt::white, 1.6));
++    } else {
++        painter.setPen(QPen(text, 1.6));
++    }
++    const QPointF c = QRectF(close).center();
++    painter.drawLine(c + QPointF(-5, -5), c + QPointF(5, 5));
++    painter.drawLine(c + QPointF(-5, 5), c + QPointF(5, -5));
++    painter.end();
+ 
+     m_backingStore->endPaint();
+ 
+     // m_backingStore->toImage().save(QString("/data/data/org.krita/files/%1.png").arg(this->objectName()));
+ }
+ 
++void QAndroidPlatformWindowManager::fitToScreen()
++{
++    // Keep the whole window with its title bar on the screen; make it smaller if it doesn't fit.
++    const QRect available = m_realWindow->screen()->availableGeometry();
++    const int top = QHighDpi::toNativePixels(paddingTop, m_realWindow->window());
++    const int side = QHighDpi::toNativePixels(paddingLBR, m_realWindow->window());
++    const QRect room = available.adjusted(side, top, -side, -side);
++    const QSize minimum = QHighDpi::toNativePixels(m_realWindow->window()->minimumSize(), m_realWindow->window());
++    QRect geom = m_realWindow->geometry();
++    if (!room.isEmpty() && !room.contains(geom)) {
++        geom.setSize(geom.size().boundedTo(room.size()).expandedTo(minimum));
++        geom.moveLeft(qMax(room.left(), qMin(geom.left(), room.right() + 1 - geom.width())));
++        geom.moveTop(qMax(room.top(), qMin(geom.top(), room.bottom() + 1 - geom.height())));
++        m_realWindow->setGeometry(geom);
++    }
++}
++
++void QAndroidPlatformWindowManager::redraw()
++{
++    if (m_oldSize.isEmpty() || !handle()) {
++        return;
++    }
++    repaint();
++    static_cast<QAndroidPlatformScreen *>(m_realWindow->screen())->setDirty(handle()->geometry());
++}
++
++QRect QAndroidPlatformWindowManager::closeButtonRect() const
++{
++    return QRect(width() - closeButtonWidth, 0, closeButtonWidth, paddingTop);
++}
++
+ void QAndroidPlatformWindowManager::move(const QPoint &pos)
+ {
+     switch (m_grabbedAction) {
+diff --git a/src/plugins/platforms/android/qandroidplatformwindowmanager.h b/src/plugins/platforms/android/qandroidplatformwindowmanager.h
+index 3ded750..b37b668 100644
+--- a/src/plugins/platforms/android/qandroidplatformwindowmanager.h
++++ b/src/plugins/platforms/android/qandroidplatformwindowmanager.h
+@@ -58,6 +58,9 @@ protected:
+ 
+ private:
+     void repaint();
++    void redraw();
++    void fitToScreen();
++    QRect closeButtonRect() const;
+     void calculatePressArea(const QPoint &pos);
+     void move(const QPoint &pos);
+     void resize(const QSize &size);
+@@ -73,6 +76,7 @@ private:
+     QRect m_oldChildGeometry;
+     QSize m_oldSize;
+     bool m_mousePressed {false}; // because synthesized events
++    bool m_closePressed {false};
+     WM_ACTION m_grabbedAction { NONE };
+ };
+ 

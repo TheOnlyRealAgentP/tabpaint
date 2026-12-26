@@ -1,0 +1,446 @@
+TabPaint: share images both ways, less pen delay, 120 Hz, DeX; fix crash when a dialog closes at once
+
+KoDialog::showEvent moved the dialog 5 ms later even if it was gone.
+
+
+diff --git a/krita/CMakeLists.txt b/krita/CMakeLists.txt
+index 18c49846d21849c02f3565e594927cebce102342..dd55107b82052e6bef29535b2558ee7f548cb697 100644
+--- a/krita/CMakeLists.txt
++++ b/krita/CMakeLists.txt
+@@ -128,7 +128,7 @@ endif()
+ # no matter what you're doing. Do not re-use versions.
+ if(ANDROID)
+     # Android had interface scaling and supporter benefit menu options added.
+-    set(KRITA5_XMLGUI_VERSION 545)
++    set(KRITA5_XMLGUI_VERSION 546)
+ else()
+     # Other systems aren't affected, they keep using the previous version.
+     set(KRITA5_XMLGUI_VERSION 543)
+@@ -136,7 +136,7 @@ endif()
+ 
+ # After updating the version number properly, put the new hash that the CMake
+ # error lists as the "actual hash" here.
+-set(krita5_xmlgui_hash_expected "3e57a1368dd7ef62f8b3885b8afc446d")
++set(krita5_xmlgui_hash_expected "820c5d151ddfde0f8a32f4db464c9e58")
+ 
+ # You can stop reading now, the stuff that follows doesn't need to be modified.
+ # ==============================================================================
+diff --git a/krita/krita5.xmlgui b/krita/krita5.xmlgui
+index dc62cd265f0abb646da176f8f2e0a0ef6ff10400..335a085c701fa7459cc9e368f314778a8a10d328 100644
+--- a/krita/krita5.xmlgui
++++ b/krita/krita5.xmlgui
+@@ -20,6 +20,7 @@ xsi:schemaLocation="http://www.kde.org/standards/kxmlgui/1.0  http://www.kde.org
+       <Action name="file_import_file"/>
+       <Action name="file_export_file"/>
+       <Action name="file_export_advanced"/>
++      <Action name="file_share"/>
+       <Separator/>
+       <Action name="file_export_pdf"/>
+       <Separator/>
+diff --git a/krita/kritamenu_android.action b/krita/kritamenu_android.action
+index b32ecf8897f244eb4d2ec79ce891fc001baf3d54..c042b998cac30e74ccb1f5f37c8c17e6c5a87fcb 100644
+--- a/krita/kritamenu_android.action
++++ b/krita/kritamenu_android.action
+@@ -2,6 +2,18 @@
+ <ActionCollection version="2" name="Android">
+   <Actions category="Interface">
+     <text>Interface</text>
++    <Action name="file_share">
++      <icon></icon>
++      <text>Share Image...</text>
++      <whatsThis></whatsThis>
++      <toolTip>Send the picture to another app or a nearby device</toolTip>
++      <iconText>Share Image</iconText>
++      <activationFlags>1</activationFlags>
++      <activationConditions>0</activationConditions>
++      <shortcut></shortcut>
++      <isCheckable>false</isCheckable>
++      <statusTip></statusTip>
++    </Action>
+     <Action name="view_tablet_bar">
+       <icon></icon>
+       <text>Show Tablet Bar</text>
+diff --git a/libs/ui/KisViewManager.cpp b/libs/ui/KisViewManager.cpp
+index 15f87198492f2f2297a39a44150b064467b0f863..cda94f3bc26b61432f0f231af1a468a51287bc74 100644
+--- a/libs/ui/KisViewManager.cpp
++++ b/libs/ui/KisViewManager.cpp
+@@ -17,6 +17,9 @@
+ #include "KisViewManager.h"
+ #ifdef Q_OS_ANDROID
+ #include "KisTabletBar.h"
++#include <QAndroidJniObject>
++#include <QStandardPaths>
++#include <QtConcurrent>
+ #endif
+ #include <QPrinter>
+ 
+@@ -609,6 +612,47 @@ void KisViewManager::setCurrentView(KisView *view)
+ }
+ 
+ #ifdef Q_OS_ANDROID
++void KisViewManager::shareImage()
++{
++    if (!d->currentImageView || !d->currentImageView->document()) {
++        return;
++    }
++    KisImageSP image = d->currentImageView->image();
++    if (!blockUntilOperationsFinished(image)) {
++        return;
++    }
++    const QImage picture = image->convertToQImage(image->bounds(), nullptr);
++    QString name = QFileInfo(d->currentImageView->document()->path()).completeBaseName();
++    // The name of a file from another app can be an address rather than a name.
++    name.replace(QRegularExpression(QStringLiteral("[^\\w .()-]+")), QStringLiteral("_"));
++    name = name.left(80).trimmed();
++    if (name.isEmpty() || name.startsWith('.')) {
++        name = QStringLiteral("TabPaint");
++    }
++    QDir folder(QStandardPaths::writableLocation(QStandardPaths::CacheLocation) + QStringLiteral("/share"));
++    folder.removeRecursively();
++    folder.mkpath(QStringLiteral("."));
++    const QString path = folder.filePath(name + QStringLiteral(".png"));
++    showFloatingMessage(i18n("Preparing the picture..."), QIcon(), 1500, KisFloatingMessage::Low);
++
++    auto *watcher = new QFutureWatcher<bool>(this);
++    connect(watcher, &QFutureWatcher<bool>::finished, this, [this, watcher, path, name]() {
++        if (watcher->result()) {
++            QAndroidJniObject::callStaticMethod<void>("org/krita/android/MainActivity",
++                                                      "shareImage",
++                                                      "(Ljava/lang/String;Ljava/lang/String;)V",
++                                                      QAndroidJniObject::fromString(path).object<jstring>(),
++                                                      QAndroidJniObject::fromString(name).object<jstring>());
++        } else {
++            showFloatingMessage(i18n("The picture could not be written. Is there free space?"), QIcon());
++        }
++        watcher->deleteLater();
++    });
++    watcher->setFuture(QtConcurrent::run([picture, path]() {
++        return !picture.isNull() && picture.save(path, "PNG");
++    }));
++}
++
+ void KisViewManager::updateTabletBar()
+ {
+     // The bar lives inside the view it floats over, so closing that view can take it along.
+@@ -804,6 +848,7 @@ void KisViewManager::createActions()
+     connect(tAction, SIGNAL(toggled(bool)), this, SLOT(showStatusBar(bool)));
+ 
+ #ifdef Q_OS_ANDROID
++    connect(actionManager()->createAction("file_share"), &QAction::triggered, this, &KisViewManager::shareImage);
+     d->showTabletBar = actionManager()->createAction("view_tablet_bar");
+     d->showTabletBar->setChecked(cfg.readEntry<bool>("showTabletBar", true));
+     connect(d->showTabletBar, &QAction::toggled, this, [this](bool shown) {
+diff --git a/libs/ui/KisViewManager.h b/libs/ui/KisViewManager.h
+index 3afd59b9ed7d2c0718ccdb187bb2bdbe20e713eb..727d7615119ffdcbcaa1f556184f8a2e6983e158 100644
+--- a/libs/ui/KisViewManager.h
++++ b/libs/ui/KisViewManager.h
+@@ -208,6 +208,7 @@ public Q_SLOTS:
+     void switchCanvasOnly(bool toggled);
+ #ifdef Q_OS_ANDROID
+     void updateTabletBar();
++    void shareImage();
+ #endif
+     void setShowFloatingMessage(bool show);
+     void showHideScrollbars();
+diff --git a/libs/widgets/KoDialog.cpp b/libs/widgets/KoDialog.cpp
+index 32383e5dc30f2768783610eebe1f12a748b47277..7405947f075a13d5214237ab6dc85fba34e01325 100644
+--- a/libs/widgets/KoDialog.cpp
++++ b/libs/widgets/KoDialog.cpp
+@@ -438,7 +438,7 @@ void KoDialog::keyPressEvent(QKeyEvent *event)
+ void KoDialog::showEvent(QShowEvent *e)
+ {
+     QDialog::showEvent(e);
+-    QTimer::singleShot(5, Qt::CoarseTimer, [&]() {
++    QTimer::singleShot(5, Qt::CoarseTimer, this, [this]() {
+         adjustPosition(parentWidget());
+     });
+ }
+diff --git a/packaging/android/apk/AndroidManifest.xml b/packaging/android/apk/AndroidManifest.xml
+index eb8e5f7d55256fc9728a4d2a5d9213339f75d896..271efa49ff451289e471278953c64c6d2b75e6eb 100644
+--- a/packaging/android/apk/AndroidManifest.xml
++++ b/packaging/android/apk/AndroidManifest.xml
+@@ -10,7 +10,7 @@
+                  android:roundIcon="@mipmap/ic_launcher_round"
+                  android:hasFragileUserData="true" >
+ 
+-        <activity android:configChanges="orientation|uiMode|screenLayout|screenSize|smallestScreenSize|layoutDirection|locale|fontScale|keyboard|keyboardHidden|navigation|mcc|mnc|density"
++        <activity android:configChanges="orientation|uiMode|screenLayout|screenSize|smallestScreenSize|layoutDirection|locale|fontScale|keyboard|keyboardHidden|navigation|mcc|mnc|density|touchscreen|colorMode|grammaticalGender|fontWeightAdjustment"
+                   android:name="org.krita.android.MainActivity"
+                   android:label="TabPaint"
+                   android:screenOrientation="unspecified"
+@@ -101,6 +101,14 @@
+                 <data android:host="*" android:pathPattern=".*\\.krz.*"/>
+             </intent-filter>
+ 
++            <!-- "Share" in Gallery, My Files, Quick Share and other apps -->
++            <intent-filter>
++                <action android:name="android.intent.action.SEND" />
++                <action android:name="android.intent.action.SEND_MULTIPLE" />
++                <category android:name="android.intent.category.DEFAULT" />
++                <data android:mimeType="image/*" />
++            </intent-filter>
++
+             <meta-data
+                 android:name="com.samsung.android.support.REMOTE_ACTION"
+                 android:resource="@xml/remote_action"/>
+@@ -139,6 +147,12 @@
+ 
+         <activity android:name="org.qtproject.qt5.android.bindings.QtActivity" />
+ 
++        <!-- Lends the one picture being shared to the app it is shared with -->
++        <provider android:name="org.krita.android.ShareProvider"
++            android:authorities="${applicationId}.share"
++            android:grantUriPermissions="true"
++            android:exported="false" />
++
+         <service android:name=".android.DocumentSaverService"
+             android:foregroundServiceType="shortService"
+             android:exported="false">
+diff --git a/packaging/android/apk/src/org/krita/android/MainActivity.java b/packaging/android/apk/src/org/krita/android/MainActivity.java
+index 0fc6f1d8c96b93876a68d3194ccb17f72637bf2e..69fe04f955a508e3669360d9639093602947a298 100644
+--- a/packaging/android/apk/src/org/krita/android/MainActivity.java
++++ b/packaging/android/apk/src/org/krita/android/MainActivity.java
+@@ -13,20 +13,26 @@ import android.app.ActivityManager;
+ import android.app.ApplicationExitInfo;
+ import android.app.ForegroundServiceStartNotAllowedException;
+ import android.app.ServiceStartNotAllowedException;
++import android.content.ClipData;
+ import android.content.Intent;
++import android.content.res.Configuration;
+ import android.net.Uri;
+ import android.os.Build;
+ import android.os.Bundle;
+ import android.util.Log;
++import android.view.Display;
+ import android.view.InputDevice;
+ import android.view.KeyEvent;
+ import android.view.MotionEvent;
+ import android.view.ViewConfiguration;
++import android.view.WindowManager;
+ 
+ import androidx.annotation.RequiresApi;
+ 
++import java.io.File;
+ import java.lang.reflect.Method;
+ import java.lang.reflect.Modifier;
++import java.util.ArrayList;
+ import java.util.List;
+ 
+ import org.krita.R;
+@@ -93,6 +99,7 @@ public class MainActivity extends QtActivity {
+         if (uri != null) {
+             JNIWrappers.openFileFromIntent(uri);
+         }
++        openFurtherSharedImages(intent);
+ 
+         super.onNewIntent(intent);
+     }
+@@ -103,10 +110,110 @@ public class MainActivity extends QtActivity {
+             if (fileUri != null) {
+                 return fileUri.toString();
+             }
++            List<Uri> shared = getSharedImages(intent);
++            if (!shared.isEmpty()) {
++                return shared.get(0).toString();
++            }
+         }
+         return null;
+     }
+ 
++    /** What another app handed over with "Share". */
++    @SuppressWarnings("deprecation")
++    private static List<Uri> getSharedImages(Intent intent) {
++        List<Uri> uris = new ArrayList<>();
++        try {
++            if (Intent.ACTION_SEND.equals(intent.getAction())) {
++                Uri uri = intent.getParcelableExtra(Intent.EXTRA_STREAM);
++                if (uri != null) {
++                    uris.add(uri);
++                }
++            } else if (Intent.ACTION_SEND_MULTIPLE.equals(intent.getAction())) {
++                List<Uri> list = intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM);
++                if (list != null) {
++                    uris.addAll(list);
++                }
++            }
++        } catch (RuntimeException e) {
++            Log.e(TAG, "Unreadable share intent", e);
++        }
++        uris.removeIf(uri -> uri == null || !"content".equals(uri.getScheme()));
++        return uris;
++    }
++
++    private void openFurtherSharedImages(Intent intent) {
++        List<Uri> shared = intent == null ? new ArrayList<>() : getSharedImages(intent);
++        for (int i = 1; i < shared.size(); i++) {
++            JNIWrappers.openFileFromIntent(shared.get(i).toString());
++        }
++    }
++
++    /** Offers a picture in the cache folder to other apps, Quick Share included. */
++    @SuppressWarnings("unused")
++    public static void shareImage(String path, String title) {
++        doWithMainActivity(activity -> activity.runOnUiThread(() -> {
++            try {
++                Uri uri = ShareProvider.uriFor(activity, new File(path));
++                Intent send = new Intent(Intent.ACTION_SEND);
++                send.setType("image/png");
++                send.putExtra(Intent.EXTRA_STREAM, uri);
++                send.putExtra(Intent.EXTRA_TITLE, title);
++                send.setClipData(ClipData.newRawUri(title, uri));
++                send.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
++                activity.startActivity(Intent.createChooser(send, null));
++            } catch (Exception e) {
++                Log.e(TAG, "Exception sharing an image", e);
++            }
++        }));
++    }
++
++    /** Ask for the fastest screen mode at the current resolution, 120 Hz on most drawing tablets. */
++    private void requestFastestDisplayMode() {
++        try {
++            Display display = getWindowManager().getDefaultDisplay();
++            Display.Mode current = display.getMode();
++            Display.Mode best = current;
++            for (Display.Mode mode : display.getSupportedModes()) {
++                if (mode.getPhysicalWidth() == current.getPhysicalWidth()
++                    && mode.getPhysicalHeight() == current.getPhysicalHeight()
++                    && mode.getRefreshRate() > best.getRefreshRate()) {
++                    best = mode;
++                }
++            }
++            WindowManager.LayoutParams attributes = getWindow().getAttributes();
++            if (attributes.preferredDisplayModeId != best.getModeId()) {
++                attributes.preferredDisplayModeId = best.getModeId();
++                getWindow().setAttributes(attributes);
++            }
++        } catch (RuntimeException e) {
++            Log.e(TAG, "Exception choosing the display mode", e);
++        }
++    }
++
++    @Override
++    public void onResume() {
++        super.onResume();
++        requestFastestDisplayMode();
++    }
++
++    @Override
++    public void onConfigurationChanged(Configuration newConfig) {
++        super.onConfigurationChanged(newConfig);
++        // The window can have moved to another screen, as with DeX.
++        requestFastestDisplayMode();
++    }
++
++    @Override
++    public boolean dispatchTouchEvent(MotionEvent event) {
++        int tool = event.getToolType(0);
++        if (event.getActionMasked() == MotionEvent.ACTION_DOWN
++            && (tool == MotionEvent.TOOL_TYPE_STYLUS || tool == MotionEvent.TOOL_TYPE_ERASER)) {
++            // Deliver this stroke's points as they come instead of once per frame.
++            getWindow().getDecorView().requestUnbufferedDispatch(event);
++        }
++        return super.dispatchTouchEvent(event);
++    }
++
+     @Override
+     public void onPause() {
+         super.onPause();
+diff --git a/packaging/android/apk/src/org/krita/android/ShareProvider.java b/packaging/android/apk/src/org/krita/android/ShareProvider.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..fc73c1f62628dcb03978f15e18dd4f22f183d54a
+--- /dev/null
++++ b/packaging/android/apk/src/org/krita/android/ShareProvider.java
+@@ -0,0 +1,92 @@
++/*
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++
++package org.krita.android;
++
++import android.content.ContentProvider;
++import android.content.ContentValues;
++import android.content.Context;
++import android.database.Cursor;
++import android.database.MatrixCursor;
++import android.net.Uri;
++import android.os.ParcelFileDescriptor;
++import android.provider.OpenableColumns;
++
++import java.io.File;
++import java.io.FileNotFoundException;
++
++/** Read-only access to the pictures in the cache folder "share", for the app one of them is shared with. */
++public class ShareProvider extends ContentProvider {
++
++    static final String FOLDER = "share";
++
++    static Uri uriFor(Context context, File file) {
++        return new Uri.Builder().scheme("content").authority(context.getPackageName() + ".share")
++            .appendPath(file.getName()).build();
++    }
++
++    private File fileFor(Uri uri) throws FileNotFoundException {
++        String name = uri.getLastPathSegment();
++        Context context = getContext();
++        if (context == null || name == null || name.contains("/") || name.startsWith(".")) {
++            throw new FileNotFoundException(uri.toString());
++        }
++        File file = new File(new File(context.getCacheDir(), FOLDER), name);
++        if (!file.isFile()) {
++            throw new FileNotFoundException(uri.toString());
++        }
++        return file;
++    }
++
++    @Override
++    public boolean onCreate() {
++        return true;
++    }
++
++    @Override
++    public ParcelFileDescriptor openFile(Uri uri, String mode) throws FileNotFoundException {
++        if (!"r".equals(mode)) {
++            throw new FileNotFoundException("Read only");
++        }
++        return ParcelFileDescriptor.open(fileFor(uri), ParcelFileDescriptor.MODE_READ_ONLY);
++    }
++
++    @Override
++    public Cursor query(Uri uri, String[] projection, String selection, String[] selectionArgs, String sortOrder) {
++        String[] columns = projection != null ? projection
++            : new String[] {OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE};
++        MatrixCursor cursor = new MatrixCursor(columns, 1);
++        try {
++            File file = fileFor(uri);
++            MatrixCursor.RowBuilder row = cursor.newRow();
++            for (String column : columns) {
++                row.add(OpenableColumns.DISPLAY_NAME.equals(column) ? file.getName()
++                    : OpenableColumns.SIZE.equals(column) ? (Object) file.length() : null);
++            }
++        } catch (FileNotFoundException e) {
++            // An empty answer says that the picture is gone.
++        }
++        return cursor;
++    }
++
++    @Override
++    public String getType(Uri uri) {
++        return "image/png";
++    }
++
++    @Override
++    public Uri insert(Uri uri, ContentValues values) {
++        throw new UnsupportedOperationException();
++    }
++
++    @Override
++    public int delete(Uri uri, String selection, String[] selectionArgs) {
++        throw new UnsupportedOperationException();
++    }
++
++    @Override
++    public int update(Uri uri, ContentValues values, String selection, String[] selectionArgs) {
++        throw new UnsupportedOperationException();
++    }
++}
