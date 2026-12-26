@@ -1,0 +1,26 @@
+Android: end the short service in time when saving takes minutes
+
+
+diff --git a/packaging/android/apk/src/org/krita/android/DocumentSaverService.java b/packaging/android/apk/src/org/krita/android/DocumentSaverService.java
+index d3331a0073f3cf07b496de4a98a2b38cdb2744cf..77922812f3f90547d8edc396a7418650c1ba0d84 100644
+--- a/packaging/android/apk/src/org/krita/android/DocumentSaverService.java
++++ b/packaging/android/apk/src/org/krita/android/DocumentSaverService.java
+@@ -235,6 +235,18 @@ public class DocumentSaverService extends Service {
+         return START_NOT_STICKY;
+     }
+ 
++    // A short service gets three minutes. Staying in the foreground after that
++    // counts as a freeze, so go on without it: the thread saves as long as
++    // Android lets the process live.
++    @Override
++    public void onTimeout(int startId) {
++        Log.w(TAG, "Saving takes longer than a short service may run");
++        synchronized (this) {
++            mStartedInForeground = false;
++        }
++        stopForeground(STOP_FOREGROUND_REMOVE);
++    }
++
+     @Override
+     public void onDestroy() {
+         Log.i(TAG, "Destroying: Kill Process = " + mKillProcess);
