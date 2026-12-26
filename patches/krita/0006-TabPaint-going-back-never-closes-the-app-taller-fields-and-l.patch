@@ -1,0 +1,206 @@
+TabPaint: going back never closes the app, taller fields and layer rows, full screen stays after canvas-only
+
+
+diff --git a/libs/ui/KisApplication.cpp b/libs/ui/KisApplication.cpp
+index 6574899ebc9108fcd2f1c100e0c9afa5271b0e22..cf32fa9d3195fe144247fe64115daf0cf79c6a79 100644
+--- a/libs/ui/KisApplication.cpp
++++ b/libs/ui/KisApplication.cpp
+@@ -23,6 +23,7 @@
+ #include "KisAndroidSplash.h"
+ #endif
+ 
++#include <QKeyEvent>
+ #include <QStandardPaths>
+ #include <QScreen>
+ #include <QDir>
+@@ -941,6 +942,16 @@ void KisApplication::hideSplashScreen()
+ 
+ bool KisApplication::notify(QObject *receiver, QEvent *event)
+ {
++#ifdef Q_OS_ANDROID
++    // The canvas takes every key, so the main window has to get this one first.
++    if (event->type() == QEvent::KeyPress && receiver->isWidgetType()
++        && static_cast<QKeyEvent *>(event)->key() == Qt::Key_Back) {
++        if (KisMainWindow *window = qobject_cast<KisMainWindow *>(static_cast<QWidget *>(receiver)->window())) {
++            receiver = window;
++        }
++    }
++#endif
++
+     try {
+         bool result = true;
+ 
+diff --git a/libs/ui/KisMainWindow.cpp b/libs/ui/KisMainWindow.cpp
+index d4bd0ef7baa0eaebec7c6cc9bbb6eb6e88082571..25b946bbe03ab7237a0f21bd86e066a426b538e0 100644
+--- a/libs/ui/KisMainWindow.cpp
++++ b/libs/ui/KisMainWindow.cpp
+@@ -44,6 +44,7 @@
+ #include <QProxyStyle>
+ #include <QScreen>
+ #include <QAction>
++#include <QKeyEvent>
+ #include <QWindow>
+ #include <QTemporaryDir>
+ #include <QScrollArea>
+@@ -1719,6 +1720,30 @@ void KisMainWindow::dragMoveEvent(QDragMoveEvent *event)
+     event->accept();
+ }
+ 
++#ifdef Q_OS_ANDROID
++void KisMainWindow::keyPressEvent(QKeyEvent *event)
++{
++    // Going back, which a swipe from the screen edge does too, must not close the pictures: it closes
++    // the popup palette or leaves the canvas-only view, and otherwise puts the app in the background. Dialogs are windows of
++    // their own, and Qt closes those.
++    if (event->key() == Qt::Key_Back) {
++        event->accept();
++        if (event->isAutoRepeat()) return;
++
++        if (d->viewManager->inputManager()->closePopupWidget()) return;
++
++        QAction *canvasOnly = d->viewManager->actionCollection()->action("view_show_canvas_only");
++        if (canvasOnly && canvasOnly->isChecked()) {
++            canvasOnly->setChecked(false);
++        } else {
++            QtAndroid::androidActivity().callMethod<jboolean>("moveTaskToBack", "(Z)Z", true);
++        }
++        return;
++    }
++    KXmlGuiWindow::keyPressEvent(event);
++}
++#endif
++
+ void KisMainWindow::dragLeaveEvent(QDragLeaveEvent *event)
+ {
+     dragLeave();
+diff --git a/libs/ui/KisMainWindow.h b/libs/ui/KisMainWindow.h
+index ad565219d2ad05986f98b2296b30ea9a75f2c2f2..8812e414adcd51fa6be18e6af3d09c43d4e1dd98 100644
+--- a/libs/ui/KisMainWindow.h
++++ b/libs/ui/KisMainWindow.h
+@@ -427,6 +427,9 @@ private Q_SLOTS:
+ protected:
+ 
+     void closeEvent(QCloseEvent * e) override;
++#ifdef Q_OS_ANDROID
++    void keyPressEvent(QKeyEvent *event) override;
++#endif
+     void resizeEvent(QResizeEvent * e) override;
+     void showEvent(QShowEvent *event) override;
+ 
+diff --git a/libs/ui/KisViewManager.cpp b/libs/ui/KisViewManager.cpp
+index cda94f3bc26b61432f0f231af1a468a51287bc74..520d6a3af6c48cb063d0680080cd3892cd588fba 100644
+--- a/libs/ui/KisViewManager.cpp
++++ b/libs/ui/KisViewManager.cpp
+@@ -17,6 +17,7 @@
+ #include "KisViewManager.h"
+ #ifdef Q_OS_ANDROID
+ #include "KisTabletBar.h"
++#include <KisAndroidUtils.h>
+ #include <QAndroidJniObject>
+ #include <QStandardPaths>
+ #include <QtConcurrent>
+@@ -1350,7 +1351,12 @@ void KisViewManager::switchCanvasOnly(bool toggled)
+         d->canvasOnlyOptions = options;
+     }
+ 
++#ifdef Q_OS_ANDROID
++    // Full screen is a matter of the whole app there. Leaving it with this mode would bring back the system bars.
++    const bool toggleFullscreen = options.hideTitlebarFullscreen && !KisAndroidUtils::isInFullScreen();
++#else
+     const bool toggleFullscreen = (options.hideTitlebarFullscreen && !cfg.fullscreenMode());
++#endif
+     const bool useCanvasOffsetCompensation = d->currentImageView &&
+                                              d->currentImageView->canvasController() &&
+                                              d->currentImageView->isMaximized() &&
+diff --git a/libs/ui/input/kis_input_manager.cpp b/libs/ui/input/kis_input_manager.cpp
+index aa71ada41131bd50a82456feca164cbd5d2272a7..db970b278a7e9a1d10c400b8e4513e61ed09bb7d 100644
+--- a/libs/ui/input/kis_input_manager.cpp
++++ b/libs/ui/input/kis_input_manager.cpp
+@@ -113,6 +113,15 @@ void KisInputManager::registerPopupWidget(KisPopupWidgetInterface *popupWidget)
+     connect(popupObject, SIGNAL(finished()), this, SLOT(deregisterPopupWidget()));
+ }
+ 
++bool KisInputManager::closePopupWidget()
++{
++    if (!d->popupWidget) return false;
++
++    const bool wasVisible = d->popupWidget->onScreen();
++    deregisterPopupWidget();
++    return wasVisible;
++}
++
+ void KisInputManager::deregisterPopupWidget()
+ {
+     if (d->popupWidget->onScreen()) {
+diff --git a/libs/ui/input/kis_input_manager.h b/libs/ui/input/kis_input_manager.h
+index 89990cace50b8e4d28aa682f741d8ee6403df69f..d01b5fb4a16e744c9c8690536700884fc9e54377 100644
+--- a/libs/ui/input/kis_input_manager.h
++++ b/libs/ui/input/kis_input_manager.h
+@@ -54,6 +54,9 @@ public:
+ 
+     void registerPopupWidget(KisPopupWidgetInterface *popupWidget);
+ 
++    /// Closes the popup widget if one is on the screen, and tells whether it was
++    bool closePopupWidget();
++
+     void toggleTabletLogger();
+ 
+     /**
+diff --git a/libs/ui/kis_config.cc b/libs/ui/kis_config.cc
+index 38037e40ff7d36624bb15431e1694c1202d1d3e7..e63fe2ebcc68037b0798c3b89355d6ae230936c6 100644
+--- a/libs/ui/kis_config.cc
++++ b/libs/ui/kis_config.cc
+@@ -2074,7 +2074,13 @@ void KisConfig::setToolbarSlider(int sliderNumber, const QString &slider)
+ 
+ int KisConfig::layerThumbnailSize(bool defaultValue) const
+ {
+-    return (defaultValue ? 20 : m_cfg.readEntry("layerThumbnailSize", 20));
++#ifdef Q_OS_ANDROID
++    // rows tall enough for a finger
++    const int defaultSize = 36;
++#else
++    const int defaultSize = 20;
++#endif
++    return (defaultValue ? defaultSize : m_cfg.readEntry("layerThumbnailSize", defaultSize));
+ }
+ 
+ void KisConfig::setLayerThumbnailSize(int size)
+diff --git a/libs/widgetutils/KisTouchStyle.cpp b/libs/widgetutils/KisTouchStyle.cpp
+index 189b9a788b4f7b5f7d60d991fc89f2f27b328a54..c0c533e2e8e88ac657dfaaad5434961c5532cb5e 100644
+--- a/libs/widgetutils/KisTouchStyle.cpp
++++ b/libs/widgetutils/KisTouchStyle.cpp
+@@ -76,6 +76,9 @@ QSize KisTouchStyle::sizeFromContents(ContentsType type, const QStyleOption *opt
+         result.setHeight(qMax(result.height(), 28));
+         break;
+     case CT_PushButton:
++    case CT_ComboBox:
++    case CT_SpinBox:
++    case CT_LineEdit:
+         result.setHeight(qMax(result.height(), 32));
+         break;
+     case CT_ItemViewItem:
+diff --git a/libs/widgetutils/KisTouchStyle.h b/libs/widgetutils/KisTouchStyle.h
+index 8d1bb5114a575a97b467bd277d976b39cb089236..425e451e6844d1c5e881d5d93be3b0e4625d10c8 100644
+--- a/libs/widgetutils/KisTouchStyle.h
++++ b/libs/widgetutils/KisTouchStyle.h
+@@ -8,7 +8,7 @@
+ #include <QProxyStyle>
+ 
+ /**
+- * Gives menus, check boxes, tabs, scroll bars and the borders between dockers
++ * Gives menus, input fields, check boxes, tabs, scroll bars and the borders between dockers
+  * a size that a finger can hit. It draws nothing itself: the look stays that
+  * of the style below it. Outside Android it changes nothing.
+  */
+diff --git a/packaging/android/apk/AndroidManifest.xml b/packaging/android/apk/AndroidManifest.xml
+index 271efa49ff451289e471278953c64c6d2b75e6eb..a71f3975e77d3387b2dc941a118158948550214d 100644
+--- a/packaging/android/apk/AndroidManifest.xml
++++ b/packaging/android/apk/AndroidManifest.xml
+@@ -8,6 +8,7 @@
+                  android:label="TabPaint"
+                  android:icon="@mipmap/ic_launcher"
+                  android:roundIcon="@mipmap/ic_launcher_round"
++                 android:enableOnBackInvokedCallback="false"
+                  android:hasFragileUserData="true" >
+ 
+         <activity android:configChanges="orientation|uiMode|screenLayout|screenSize|smallestScreenSize|layoutDirection|locale|fontScale|keyboard|keyboardHidden|navigation|mcc|mnc|density|touchscreen|colorMode|grammaticalGender|fontWeightAdjustment"
